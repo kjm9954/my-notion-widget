@@ -133,14 +133,64 @@ export function tasksForDay(state, mode, date) {
   return orderedTasks(state).filter(task => modeOf(task) === mode && task.date === date);
 }
 
+// progress: 진행 게이지용 완료량(완료 업무 1 + 미완료 업무의 하위 할 일 체크 비율). done·remaining은 업무 개수 그대로.
 export function board(tasks) {
   const lanes = Object.fromEntries([...LANE_ORDER, 'done'].map(status => [status, []]));
   for (const task of tasks) lanes[statusOf(task)].push(task);
   for (const status of LANE_ORDER) lanes[status].sort(byDue);
   lanes.done.sort((a, b) => a.order - b.order);
   const done = lanes.done.length;
-  return { lanes, total:tasks.length, done, remaining:tasks.length - done };
+  const progress = tasks.reduce((sum, task) => sum + taskProgress(task), 0);
+  return { lanes, total:tasks.length, done, remaining:tasks.length - done, progress };
 }
+
+// ───────── 하위 할 일 ─────────
+// task.subs = [{ id, t, done }]. 서버와 같은 규칙: 글자 앞뒤 공백 제거 후 120자, 빈 값·중복 id 제외, 업무당 8개, 배열 순서.
+export const SUB_LIMIT = 8;
+export const SUB_TEXT_MAX = 120;
+// 하위 할 일을 전부 체크해도 업무가 완료되지 않았으면 1 바로 아래로 센다(게이지 만점은 업무를 실제로 완료했을 때만).
+export const SUB_PROGRESS_CAP = .99;
+export const cleanSubText = value => String(value ?? '').trim().slice(0, SUB_TEXT_MAX).trim();
+export function subsOf(task) {
+  const ids = new Set();
+  const subs = [];
+  for (const value of Array.isArray(task?.subs) ? task.subs : []) {
+    const id = String(value?.id ?? '').trim().slice(0, 120);
+    const t = cleanSubText(value?.t);
+    if (!id || !t || ids.has(id)) continue;
+    ids.add(id);
+    subs.push({ id, t, done:value?.done === true });
+    if (subs.length >= SUB_LIMIT) break;
+  }
+  return subs;
+}
+// 서버가 subs를 저장해 돌려주는지(새 서버는 모든 업무에 subs 배열이 있다). 그 전에는 하위 할 일 화면을 열지 않는다.
+export const subsSupported = state => (state?.tasks || []).some(task => Array.isArray(task?.subs));
+// 카드 메타 "완료/전체". 하위 할 일이 없으면 null.
+export function subCount(task) {
+  const subs = subsOf(task);
+  return subs.length ? { done:subs.filter(sub => sub.done).length, total:subs.length } : null;
+}
+export function taskProgress(task) {
+  if (isDone(task)) return 1;
+  const count = subCount(task);
+  return count ? Math.min(count.done / count.total, SUB_PROGRESS_CAP) : 0;
+}
+export const sameSubs = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+// 변경 함수(현재 목록 → 다음 목록). 화면 반영과 서버 저장이 같은 함수를 쓴다.
+export const subChange = {
+  add:sub => subs => {
+    const t = cleanSubText(sub.t);
+    return t && subs.length < SUB_LIMIT && !subs.some(item => item.id === sub.id) ? [...subs, { id:sub.id, t, done:false }] : subs;
+  },
+  done:(id, done) => subs => subs.map(sub => sub.id === id ? { ...sub, done:done === true } : sub),
+  // 글자를 다 지우고 저장하면 삭제
+  text:(id, value) => subs => {
+    const t = cleanSubText(value);
+    return t ? subs.map(sub => sub.id === id ? { ...sub, t } : sub) : subs.filter(sub => sub.id !== id);
+  },
+  remove:id => subs => subs.filter(sub => sub.id !== id)
+};
 
 // ───────── 이번 주 ─────────
 // 완료한 업무는 doneAt 날짜, 없으면 기존 week-review 규칙대로 task.date.

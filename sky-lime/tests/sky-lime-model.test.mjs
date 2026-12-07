@@ -3,7 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { worklogToday, calendarToday, mondayOf, dayLabel, weekRangeLabel, statusOf, uncheckStatus, withStatus,
   goalNumber, goalIdFor, categoryOf, categoryValue, categoriesFor, dueInfo, board, tasksForDay, weeklyGoals,
-  weekDays, dayCountLabel, effectiveDay, notesFor, notesHaveMode, supportsReview, storableStatus } from '../Worklog/sky-lime-model.mjs';
+  weekDays, dayCountLabel, effectiveDay, notesFor, notesHaveMode, supportsReview, storableStatus,
+  subsOf, subCount, subsSupported, taskProgress, subChange, sameSubs, SUB_LIMIT } from '../Worklog/sky-lime-model.mjs';
 
 const today = '2026-10-14';
 const task = (id, extra = {}) => ({ id, mode:'work', date:today, title:`업무 ${id}`, status:'wait', done:false, due:null, proj:'', goalId:null, ...extra });
@@ -116,4 +117,55 @@ test('검토 대기: 서버 지원 신호가 있을 때만 review, 아니면 예
   assert.equal(supportsReview({ tasks:[task(1, { status:'review' })] }), true, '응답에 review 상태');
   assert.equal(supportsReview({ tasks:[task(1, { status:'done', done:true, prevStatus:'review' })] }), true, '완료 업무의 이전 상태가 review');
   assert.equal(supportsReview({ tasks:[task(1, { status:'done', done:true, prevStatus:'doing' })] }), false);
+});
+
+test('하위 할 일 정규화: 없으면 빈 목록, 120자·빈 값·중복 id·8개 제한(서버와 같은 규칙)', () => {
+  assert.deepEqual(subsOf(task(1)), []);
+  assert.deepEqual(subsOf(task(1, { subs:'x' })), []);
+  const subs = subsOf(task(1, { subs:[
+    { id:'s1', t:'  앞뒤 공백  ', done:true }, { id:'s2', t:'  ' }, { id:'', t:'id 없음' }, { id:'s1', t:'중복' },
+    { id:'s3', t:'가'.repeat(130), done:'yes' }, ...Array.from({ length:10 }, (_, index) => ({ id:`n${index}`, t:`항목 ${index}` }))
+  ] }));
+  assert.equal(subs.length, SUB_LIMIT);
+  assert.deepEqual(subs[0], { id:'s1', t:'앞뒤 공백', done:true });
+  assert.deepEqual([subs[1].t.length, subs[1].done], [120, false]);
+  assert.equal(subsSupported({ tasks:[task(1)] }), false, '구 서버 응답(subs 없음)');
+  assert.equal(subsSupported({ tasks:[task(1), task(2, { subs:[] })] }), true);
+});
+
+test('하위 할 일 카드 메타 · 진행 게이지 · 남은 개수', () => {
+  const four = [{ id:'a', t:'1', done:true }, { id:'b', t:'2', done:true }, { id:'c', t:'3' }, { id:'d', t:'4' }];
+  assert.deepEqual(subCount(task(1, { subs:four })), { done:2, total:4 });
+  assert.equal(subCount(task(1, { subs:[] })), null);
+  // 5개 중 완료 1, 2/4 하나 → (1 + 0.5) / 5 = 30%
+  const tasks = [task('done', { status:'done', done:true }), task('half', { subs:four }), task('x'), task('y'), task('z')];
+  const model = board(tasks);
+  assert.equal(model.progress / model.total, .3);
+  assert.deepEqual([model.done, model.remaining], [1, 4], '남은 개수는 업무 개수(하위 할 일은 세지 않음)');
+  // 하위를 전부 체크해도 업무가 미완료면 1 바로 아래, 완료한 업무는 하위 체크와 관계없이 1
+  const all = four.map(sub => ({ ...sub, done:true }));
+  assert.ok(taskProgress(task(1, { subs:all })) < 1);
+  assert.ok(taskProgress(task(1, { subs:all })) > .95);
+  assert.equal(taskProgress(task(1, { status:'done', done:true, subs:four })), 1);
+  assert.equal(taskProgress(task(1)), 0);
+  const onlySubs = board([task('a', { subs:all })]);
+  assert.ok(onlySubs.progress < onlySubs.total, '전부 체크해도 만점(환호) 아님');
+});
+
+test('하위 할 일 변경: 추가(8개·빈 값 제한), 체크, 글자 수정(다 지우면 삭제), 삭제', () => {
+  let subs = [];
+  subs = subChange.add({ id:'a', t:'  첫째  ' })(subs);
+  assert.deepEqual(subs, [{ id:'a', t:'첫째', done:false }]);
+  assert.equal(subChange.add({ id:'b', t:'   ' })(subs), subs, '빈 값은 추가하지 않음');
+  for (let index = 0; index < 10; index += 1) subs = subChange.add({ id:`n${index}`, t:`항목 ${index}` })(subs);
+  assert.equal(subs.length, SUB_LIMIT);
+  subs = subChange.done('a', true)(subs);
+  assert.equal(subs[0].done, true);
+  subs = subChange.text('a', ' 고친 글자 ')(subs);
+  assert.equal(subs[0].t, '고친 글자');
+  subs = subChange.text('a', '   ')(subs);
+  assert.equal(subs.some(sub => sub.id === 'a'), false, '다 지우고 저장하면 삭제');
+  subs = subChange.remove('n0')(subs);
+  assert.equal(subs.length, SUB_LIMIT - 2);
+  assert.equal(sameSubs(subs, subs.map(sub => ({ ...sub }))), true);
 });

@@ -1503,6 +1503,23 @@ function defaultWorklogState() {
   };
 }
 
+// 하위 할 일: [{ id, t, done }] · 글자 120자(앞뒤 공백 제거, 빈 값 제외) · 업무당 8개 · 배열 순서 유지
+const WORKLOG_SUB_LIMIT = 8;
+const WORKLOG_SUB_TEXT_MAX = 120;
+function normalizeWorklogSubs(raw) {
+  const ids = new Set();
+  const subs = [];
+  for (const value of Array.isArray(raw) ? raw : []) {
+    const id = cleanText(value?.id, 120);
+    const t = cleanText(value?.t, WORKLOG_SUB_TEXT_MAX).trim();
+    if (!id || !t || ids.has(id)) continue;
+    ids.add(id);
+    subs.push({ id, t, done: value?.done === true });
+    if (subs.length >= WORKLOG_SUB_LIMIT) break;
+  }
+  return subs;
+}
+
 export function normalizeWorklogState(raw) {
   const source = raw && typeof raw === "object" ? raw : {};
   const revision = Number(source.revision);
@@ -1537,6 +1554,7 @@ export function normalizeWorklogState(raw) {
       memo: cleanText(value?.memo, 4000),
       rolledFrom: validDateKey(value?.rolledFrom) ? value.rolledFrom : null,
       progressTouched: value?.progressTouched === true,
+      subs: normalizeWorklogSubs(value?.subs),
     };
   }).filter(Boolean);
   const weekKey = value => /^\d{4}-W\d{2}$/.test(String(value || "")) ? String(value) : "";
@@ -1789,6 +1807,7 @@ async function patchWorklogState(env, rawPatch) {
     // 이미 있는 작업을 덮어쓸 때:
     // - prevStatus: 막 완료되면 직전 상태(doing/wait/review)를 남기고, 그 밖에는 저장된 값을 유지한다
     // - goalId·doneAt: 패치에 그 필드가 없으면 저장된 값을 유지한다(doneAt 은 완료 해제 시 비운다)
+    // - subs(하위 할 일): 패치에 그 필드가 없으면 저장된 값을 유지한다(subs를 모르는 위젯·앱이 덮어써도 지워지지 않게)
     statements.push(env.DB.prepare(
       `INSERT INTO worklog_tasks (instance_id, task_id, payload, position, updated_at)
        VALUES (
@@ -1813,7 +1832,9 @@ async function patchWorklogState(env, rawPatch) {
              WHEN ? THEN json_extract(excluded.payload, '$.doneAt')
              WHEN json_extract(worklog_tasks.payload, '$.done') THEN
                COALESCE(json_extract(worklog_tasks.payload, '$.doneAt'), json_extract(worklog_tasks.payload, '$.date'))
-             ELSE ? END),
+             ELSE ? END,
+           '$.subs', json(CASE WHEN ? THEN json_extract(excluded.payload, '$.subs')
+             ELSE COALESCE(json_extract(worklog_tasks.payload, '$.subs'), '[]') END)),
          updated_at = excluded.updated_at`
     ).bind(
       instanceId,
@@ -1824,6 +1845,7 @@ async function patchWorklogState(env, rawPatch) {
       Number(Object.hasOwn(source, "goalId")),
       Number(Object.hasOwn(source, "doneAt")),
       seoulDateKey(now),
+      Number(Object.hasOwn(source, "subs")),
     ));
   });
   deleteIds.forEach(id => {

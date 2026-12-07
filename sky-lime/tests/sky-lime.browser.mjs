@@ -8,6 +8,8 @@ import { resolve, extname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
+import { subsOf } from '../Worklog/sky-lime-model.mjs';
+
 const require = createRequire(import.meta.url);
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -30,7 +32,8 @@ function task(id, extra = {}) {
 function fixture() {
   const tasks = [
     task('a1', { title:'분기 지표 정리 문서 초안 작성', status:'doing', due:'2026-10-16', proj:'문서', goalId:'worklog:goal:1',
-      memo:'지표 정의를 먼저 맞추고 표 세 개를 정리한 다음, 공유 전에 숫자 단위와 표기 방식을 한 번 더 확인하기' }),
+      memo:'지표 정의를 먼저 맞추고 표 세 개를 정리한 다음, 공유 전에 숫자 단위와 표기 방식을 한 번 더 확인하기',
+      subs:[{ id:'s1', t:'지표 정의 맞추기', done:true }, { id:'s2', t:'표 세 개 정리', done:true }, { id:'s3', t:'숫자 단위 확인', done:false }, { id:'s4', t:'공유 전 검토', done:false }] }),
     task('a2', { title:'신규 기능 점검 회의 자료를 모으고 안건 순서와 참석자 확인까지 마치기', status:'doing', due:TODAY, proj:'회의', goalId:'worklog:goal:2', memo:'참석자 일정 다시 확인' }),
     task('a3', { title:'계약 조건 확인 요청', status:'review', due:'2026-10-15', memo:'회신 기다리는 중' }),
     task('a4', { title:'백로그 우선순위 재정렬', due:'2026-10-12', proj:'문서', goalId:'worklog:goal:3', memo:'다음 주 일정 기준' }),
@@ -62,29 +65,36 @@ function fixture() {
 }
 const emptyFixture = () => ({ ...fixture(), worklog:{ ...fixture().worklog, tasks:[] }, notes:{ items:[] } });
 
-// legacy=true: review·prevStatus·메모 mode를 모르는 기존 서버처럼 응답한다.
+// legacy=true: review·prevStatus·메모 mode·하위 할 일(subs)을 모르는 기존 서버처럼 응답한다.
 // legacy='review': 그 서버에서 상태 목록에 review만 더한 경우(저장된 업무에는 아직 review가 없다).
-function normalizeTask(raw, legacy) {
+// legacy=false(새 서버): subs는 서버와 같은 규칙으로 정리하고, upsert에 subs가 없으면 저장된 값을 유지한다.
+function normalizeTask(raw, legacy, previous = null) {
   const next = { ...raw };
   if (legacy) {
     const statuses = legacy === 'review' ? ['doing', 'done', 'wait', 'review'] : ['doing', 'done', 'wait'];
     if (!statuses.includes(next.status)) next.status = 'wait';
     delete next.prevStatus;
     delete next.statusChangedAt;
+    delete next.subs;
+  } else {
+    next.subs = subsOf({ subs:Object.hasOwn(raw, 'subs') ? raw.subs : previous?.subs });
   }
   if (next.done || next.status === 'done') { next.done = true; next.status = 'done'; }
   return next;
 }
 
-async function setup(browser, { dbs = { [KEY]:fixture(), [OTHER_KEY]:fixture() }, legacy = false, viewport = { width:1450, height:900 } } = {}) {
+async function setup(browser, { dbs = { [KEY]:fixture(), [OTHER_KEY]:fixture() }, legacy = false, viewport = { width:1450, height:900 }, contextOptions = {} } = {}) {
   if (legacy) {
-    // 현재 운영 서버처럼: 저장된 기록에도 review·prevStatus·statusChangedAt·메모 mode가 없다.
+    // 현재 운영 서버처럼: 저장된 기록에도 review·prevStatus·statusChangedAt·메모 mode·subs가 없다.
     for (const db of Object.values(dbs)) {
       db.worklog.tasks = db.worklog.tasks.map(item => normalizeTask(item, true));
       db.notes.items = db.notes.items.map(({ mode, ...item }) => item);
     }
+  } else {
+    // 새 서버: 모든 업무에 subs 배열(없으면 빈 배열)
+    for (const db of Object.values(dbs)) db.worklog.tasks = db.worklog.tasks.map(item => normalizeTask(item, false));
   }
-  const context = await browser.newContext({ viewport, timezoneId:'Asia/Seoul', serviceWorkers:'block' });
+  const context = await browser.newContext({ viewport, timezoneId:'Asia/Seoul', serviceWorkers:'block', ...contextOptions });
   const errors = [];
   const external = [];
   context.on('page', page => {
@@ -113,6 +123,7 @@ async function setup(browser, { dbs = { [KEY]:fixture(), [OTHER_KEY]:fixture() }
       if (!db) { (dbs.__unknown ||= []).push(entry); return route.fulfill({ status:404, headers, json:{ ok:false, error:'unknown fixture instance' } }); }
       db.requests.push(entry);
       if (db.fail) return route.fulfill({ status:503, headers, json:{ ok:false, error:'offline fixture' } });
+      if (db.failWrites && request.method() === 'POST') { db.failedWrites = (db.failedWrites || 0) + 1; return route.fulfill({ status:500, headers, json:{ ok:false, error:'write failure fixture' } }); }
       let data;
       if (request.method() === 'POST') {
         entry.body = request.postData() || '';
@@ -120,8 +131,8 @@ async function setup(browser, { dbs = { [KEY]:fixture(), [OTHER_KEY]:fixture() }
         const body = request.postDataJSON();
         if (url.pathname === '/api/worklog/patch') {
           for (const upsert of body.upserts || []) {
-            const next = normalizeTask(upsert, legacy);
-            const index = db.worklog.tasks.findIndex(item => item.id === next.id);
+            const index = db.worklog.tasks.findIndex(item => item.id === upsert.id);
+            const next = normalizeTask(upsert, legacy, db.worklog.tasks[index]);
             if (index >= 0) db.worklog.tasks[index] = next; else db.worklog.tasks.push(next);
           }
           db.worklog.tasks = db.worklog.tasks.filter(item => !(body.deleteIds || []).includes(item.id));
@@ -650,5 +661,419 @@ test('스크린샷: 1450px · 1050px 페이지 배치', { timeout:120000, skip:!
     }
   }
   assert.deepEqual(h.errors, []);
+  await h.context.close();
+});
+
+// ───────── 하위 할 일(subs) ─────────
+const settle = (ms = 350) => new Promise(done => setTimeout(done, ms));
+const savedSubs = (db, id) => db.worklog.tasks.find(item => item.id === id).subs;
+const subTexts = page => page.locator('[data-subs-list] [data-sub]').evaluateAll(rows => rows.map(row => row.querySelector('.sl-sub-text, .sl-sub-input')?.textContent || row.querySelector('input')?.value));
+const panelBox = page => page.locator('.sl-detail').evaluate(node => { const r = node.getBoundingClientRect(); return { x:r.x, y:r.y, width:r.width, height:r.height }; });
+const subsBox = page => page.locator('.sl-subs').evaluate(node => { const r = node.getBoundingClientRect(); return { x:Math.round(r.x), y:Math.round(r.y), width:Math.round(r.width) }; });
+
+test('하위 할 일 PC 1320: 두 칸 창 · 추가·체크·고치기·삭제 · 카드 완료/전체 · 같은 값·입력 중 저장 없음 · 달력 전환', { timeout:180000 }, async () => {
+  const h = await setup(browser, { viewport:{ width:1320, height:900 }, contextOptions:{ deviceScaleFactor:2 } });
+  const db = h.dbs[KEY];
+  const page = await h.open('worklog', { width:1320, height:900 });
+  // 카드: 메타 줄 끝 "· 2/4"(같은 회색·크기), 높이는 그대로
+  assert.equal(await page.locator('[data-task="a1"] .sl-card-meta').textContent(), '문서·D-2·2/4');
+  const style = selector => page.locator(selector).evaluate(node => [getComputedStyle(node).color, getComputedStyle(node).fontSize, getComputedStyle(node).fontWeight]);
+  assert.deepEqual(await style('[data-task="a1"] [data-sub-count]'), await style('[data-task="a1"] .sl-card-meta > span:first-child'));
+  const cardHeight = await page.locator('[data-task="a1"]').evaluate(node => node.getBoundingClientRect().height);
+  await shot(page, 'subs-pc-1320-board');
+
+  await page.locator('[data-task="a1"] .sl-card-title').click();
+  await page.locator('.sl-detail.is-split').waitFor();
+  const first = await panelBox(page);
+  assert.equal(Math.round(first.width), 820);
+  const geo = await page.evaluate(() => {
+    const left = document.querySelector('.sl-detail-left').getBoundingClientRect();
+    const right = document.querySelector('.sl-subs').getBoundingClientRect();
+    const subs = getComputedStyle(document.querySelector('.sl-subs'));
+    return { right:right.width, gap:right.left - left.right, top:right.top - left.top, border:subs.borderStyle, bg:subs.backgroundColor };
+  });
+  assert.deepEqual([Math.round(geo.right), Math.round(geo.gap), Math.round(geo.top)], [300, 36, 0]);
+  assert.deepEqual([geo.border, geo.bg], ['none', 'rgba(0, 0, 0, 0)'], '구분선·박스 없음');
+  assert.equal(await page.locator('.sl-subs-head').textContent(), '하위 할 일2/4');
+  assert.deepEqual(await subTexts(page), ['지표 정의 맞추기', '표 세 개 정리', '숫자 단위 확인', '공유 전 검토']);
+  assert.equal(Math.round(await page.locator('[data-sub="s1"]').evaluate(node => node.getBoundingClientRect().height)), 34);
+  assert.deepEqual(await page.locator('[data-sub="s1"] .sl-sub-text').evaluate(node => [getComputedStyle(node).textDecorationLine, getComputedStyle(node).color]), ['line-through', 'rgb(154, 154, 150)']);
+  assert.equal(await page.locator('[data-sub="s3"] .sl-sub-text').evaluate(node => getComputedStyle(node).textDecorationLine), 'none');
+  assert.equal(await page.locator('[data-sub-add]').getAttribute('placeholder'), '하위 할 일 추가');
+  // ✕는 줄에 올렸을 때만
+  assert.equal(await page.locator('[data-sub-delete="s3"]').evaluate(node => getComputedStyle(node).opacity), '0');
+  await page.locator('[data-sub="s3"]').hover();
+  await page.waitForFunction(() => getComputedStyle(document.querySelector('[data-sub-delete="s3"]')).opacity === '1');
+  await shot(page, 'subs-pc-1320-detail');
+
+  let writes = db.writes.length;
+  const add = page.locator('[data-sub-add]');
+  // 입력하는 동안에는 저장하지 않고, Enter로 추가 · 커서 유지
+  await add.click();
+  await add.pressSequentially('발표 자료 묶기');
+  await settle();
+  assert.equal(db.writes.length, writes, '입력 중 저장 없음');
+  await add.press('Enter');
+  await page.waitForFunction(() => document.querySelectorAll('[data-subs-list] [data-sub]').length === 5);
+  assert.equal(await page.evaluate(() => document.activeElement?.matches('[data-sub-add]')), true, '커서 유지');
+  assert.equal(await add.inputValue(), '');
+  await settle();
+  assert.equal(db.writes.length, ++writes);
+  assert.equal(savedSubs(db, 'a1').at(-1).t, '발표 자료 묶기');
+  assert.equal(await page.locator('[data-task="a1"] [data-sub-count]').textContent(), '2/5');
+  assert.equal(await page.locator('.sl-subs-count').textContent(), '2/5');
+  // 빈 값은 추가하지 않고, 120자까지만
+  await add.fill('    ');
+  await add.press('Enter');
+  await settle();
+  assert.equal(db.writes.length, writes, '빈 값 저장 없음');
+  await add.fill('가'.repeat(130));
+  assert.equal((await add.inputValue()).length, 120);
+  await add.press('Enter');
+  await settle();
+  assert.equal(db.writes.length, ++writes);
+  assert.equal(savedSubs(db, 'a1').at(-1).t.length, 120);
+  // 체크: 회색 + 취소선, 카드 숫자 갱신. 부모 업무 상태는 그대로
+  await page.locator('[data-sub-toggle="s3"]').click();
+  await page.waitForFunction(() => document.querySelector('[data-sub="s3"]')?.classList.contains('is-done'));
+  await settle();
+  assert.equal(db.writes.length, ++writes);
+  assert.equal(savedSubs(db, 'a1').find(sub => sub.id === 's3').done, true);
+  assert.equal(db.worklog.tasks.find(item => item.id === 'a1').status, 'doing');
+  assert.equal(await page.locator('[data-task="a1"] [data-sub-count]').textContent(), '3/6');
+  // 글자 눌러 고치기: Enter = 저장
+  await page.locator('[data-sub-edit="s4"]').click();
+  const edit = page.locator('[data-sub-input="s4"]');
+  await edit.waitFor();
+  assert.equal(await edit.evaluate(node => document.activeElement === node), true);
+  await edit.fill('공유 전 최종 검토');
+  await settle();
+  assert.equal(db.writes.length, writes, '고치는 중 저장 없음');
+  await edit.press('Enter');
+  await page.waitForFunction(() => document.querySelector('[data-sub-edit="s4"]')?.textContent === '공유 전 최종 검토');
+  await settle();
+  assert.equal(db.writes.length, ++writes);
+  assert.equal(savedSubs(db, 'a1').find(sub => sub.id === 's4').t, '공유 전 최종 검토');
+  // Esc = 취소(창은 열린 채), 같은 글자로 Enter = 저장 없음
+  await page.locator('[data-sub-edit="s4"]').click();
+  await page.locator('[data-sub-input="s4"]').fill('바꾸다 취소');
+  await page.locator('[data-sub-input="s4"]').press('Escape');
+  await page.waitForFunction(() => document.querySelector('[data-sub-edit="s4"]')?.textContent === '공유 전 최종 검토');
+  assert.equal(await page.locator('.sl-detail').count(), 1);
+  await page.locator('[data-sub-edit="s4"]').click();
+  await page.locator('[data-sub-input="s4"]').press('Enter');
+  await settle();
+  assert.equal(db.writes.length, writes, '같은 내용은 다시 저장하지 않음');
+  // 바깥 클릭 = 저장
+  await page.locator('[data-sub-edit="s2"]').click();
+  await page.locator('[data-sub-input="s2"]').fill('표 두 개 정리');
+  await page.locator('.sl-panel-kicker').click();
+  await page.waitForFunction(() => document.querySelector('[data-sub-edit="s2"]')?.textContent === '표 두 개 정리');
+  await settle();
+  assert.equal(db.writes.length, ++writes);
+  // 다 지우고 저장 = 삭제
+  await page.locator('[data-sub-edit="s2"]').click();
+  await page.locator('[data-sub-input="s2"]').fill('');
+  await page.locator('[data-sub-input="s2"]').press('Enter');
+  await page.waitForFunction(() => !document.querySelector('[data-sub="s2"]'));
+  await settle();
+  assert.equal(db.writes.length, ++writes);
+  assert.equal(savedSubs(db, 'a1').some(sub => sub.id === 's2'), false);
+  // ✕ = 확인 없이 바로 삭제
+  await page.locator('[data-sub="s1"]').hover();
+  await page.locator('[data-sub-delete="s1"]').click();
+  await page.waitForFunction(() => !document.querySelector('[data-sub="s1"]'));
+  await settle();
+  assert.equal(db.writes.length, ++writes);
+  assert.deepEqual(savedSubs(db, 'a1').map(sub => sub.id).slice(0, 2), ['s3', 's4']);
+  // 8개까지: 다 차면 입력 비활성 + 안내 문구. 창 높이는 그대로
+  for (const text of ['자료 1', '자료 2', '자료 3', '자료 4']) { await add.fill(text); await add.press('Enter'); }
+  await page.waitForFunction(() => document.querySelectorAll('[data-subs-list] [data-sub]').length === 8);
+  await settle(500);
+  writes += 4;
+  assert.equal(db.writes.length, writes);
+  assert.equal(savedSubs(db, 'a1').length, 8);
+  assert.equal(await add.isDisabled(), true);
+  assert.equal(await add.getAttribute('placeholder'), '8개까지 넣을 수 있어요');
+  const eight = await panelBox(page);
+  assert.equal(Math.round(eight.height), Math.round(first.height), '8개여도 창 높이 그대로');
+  assert.equal((await noOverflow(page)).scroll, false);
+  await shot(page, 'subs-pc-1320-eight');
+  // 달력: 왼쪽만 달력, 오른쪽 하위 할 일은 같은 자리
+  const right = await subsBox(page);
+  await page.locator('[data-open-cal]').click();
+  await page.locator('.sl-detail-left .sl-cal-grid').waitFor();
+  assert.deepEqual(await subsBox(page), right);
+  assert.equal(await page.locator('[data-subs-list] [data-sub]').count(), 8);
+  assert.equal(Math.round((await panelBox(page)).height), Math.round(first.height));
+  await shot(page, 'subs-pc-1320-calendar');
+  // 달력 화면에서도 하위 할 일 체크 가능
+  await page.locator('[data-sub-toggle="s4"]').click();
+  await settle();
+  assert.equal(db.writes.length, ++writes);
+  await page.locator('[data-pick-date="2026-10-20"]').click();
+  await page.locator('.sl-detail-left .sl-detail-main').waitFor();
+  await settle();
+  assert.equal(db.writes.length, ++writes);
+  // 다른 필드만 고쳐도 하위 할 일은 그대로
+  const before = JSON.stringify(savedSubs(db, 'a1'));
+  await page.locator('[data-field="memo"]').fill('메모만 바꿈');
+  await page.locator('[data-field="memo"]').press('Enter');
+  await settle();
+  assert.equal(db.writes.length, ++writes);
+  assert.equal(db.worklog.tasks.find(item => item.id === 'a1').due, '2026-10-20');
+  assert.equal(JSON.stringify(savedSubs(db, 'a1')), before);
+  assert.ok(db.writes.every(entry => entry.path === '/api/worklog/patch'), '기존 patch 경로만');
+  // 새로고침·다른 기기: 서버 값 그대로
+  await page.locator('[data-close-detail].sl-close').click();
+  const other = await h.open('worklog', { width:1320, height:900 });
+  assert.equal(await other.locator('[data-task="a1"] [data-sub-count]').textContent(), '2/8');
+  await other.locator('[data-task="a1"] .sl-card-title').click();
+  await other.locator('.sl-detail.is-split').waitFor();
+  assert.equal(await other.locator('[data-subs-list] [data-sub]').count(), 8);
+  // 하위 할 일이 없으면 카드·창에 숫자 없음, 카드 높이는 같다
+  db.worklog.tasks.find(item => item.id === 'a1').subs = [];
+  db.worklog.revision += 1; // 다른 기기에서 비운 뒤 공유 캐시(2분)가 지난 상황
+  await other.clock.setFixedTime(new Date(NOW.getTime() + 360001));
+  await other.reload();
+  await other.waitForFunction(() => document.getElementById('app').dataset.status === 'ready');
+  await other.waitForFunction(() => document.querySelector('[data-task="a1"]') && !document.querySelector('[data-task="a1"] [data-sub-count]'));
+  assert.equal(await other.locator('[data-task="a1"] .sl-card-meta').textContent(), '문서·D-6');
+  assert.equal(await other.locator('[data-task="a1"]').evaluate(node => node.getBoundingClientRect().height), cardHeight);
+  await other.locator('[data-task="a1"] .sl-card-title').click();
+  await other.locator('.sl-detail.is-split').waitFor();
+  assert.equal(await other.locator('.sl-subs-head').textContent(), '하위 할 일');
+  assert.deepEqual(h.errors, []);
+  await h.context.close();
+});
+
+test('하위 할 일 게이지: 체크 비율만큼 진행 · 전부 체크해도 업무 완료 전에는 만점·환호 없음 · 남은 개수는 업무 수', { timeout:90000 }, async () => {
+  const db = fixture();
+  const four = (done = 2) => Array.from({ length:4 }, (_, index) => ({ id:`g${index}`, t:`단계 ${index + 1}`, done:index < done }));
+  db.worklog.tasks = [
+    task('x1', { status:'done', done:true, doneAt:TODAY, prevStatus:'doing' }), task('x2', { status:'doing', subs:four() }),
+    task('x3'), task('x4'), task('x5'),
+    task('z1', { date:'2026-10-15' }),
+    task('y1', { date:'2026-10-16', subs:[{ id:'h1', t:'반', done:true }, { id:'h2', t:'남은 반', done:false }] }), task('y2', { date:'2026-10-16' })
+  ];
+  const h = await setup(browser, { dbs:{ [KEY]:db } });
+  const page = await h.open('worklog', { width:1320, height:900 });
+  const gauge = () => page.evaluate(() => ({
+    ratio:Number(document.getElementById('gauge').style.getPropertyValue('--gauge-ratio')),
+    face:document.querySelector('.sl-face-img.is-on')?.dataset.face,
+    cheer:document.getElementById('face').classList.contains('is-cheer'),
+    remain:document.getElementById('remain').textContent
+  }));
+  // 5개 중 완료 1 + 2/4 하나 → 30%
+  let g = await gauge();
+  assert.deepEqual([g.ratio, g.face, g.remain], [.3, 'v', '4개 남음']);
+  // 완료·하위 진행 모두 0 → 손 흔들기, 완료 없이 하위 진행만 → 브이
+  await page.locator('[data-day="1"]').click();
+  g = await gauge();
+  assert.deepEqual([g.ratio, g.face], [0, 'wave']);
+  await page.locator('[data-day="1"]').click();
+  g = await gauge();
+  assert.deepEqual([g.ratio, g.face, g.remain], [.25, 'v', '2개 남음']);
+  await page.locator('[data-go-today]').click();
+  // 하위 할 일 전부 체크(업무는 미완료) → 1 바로 아래, 환호 없음. 부드럽게 이동(값이 바뀔 때만)
+  await page.locator('[data-task="x2"] .sl-card-title').click();
+  await page.locator('[data-sub-toggle="g2"]').click();
+  await page.waitForFunction(() => !document.getElementById('gauge').classList.contains('is-instant'));
+  assert.match(await page.locator('#progress').evaluate(node => getComputedStyle(node).transition), /width/);
+  await page.locator('[data-sub-toggle="g3"]').click();
+  await settle();
+  g = await gauge();
+  assert.ok(Math.abs(g.ratio - (1 + .99) / 5) < 1e-9, String(g.ratio));
+  assert.deepEqual([g.face, g.cheer, g.remain], ['v', false, '4개 남음']);
+  assert.equal(db.worklog.tasks.find(item => item.id === 'x2').done, false, '하위를 다 체크해도 업무는 자동 완료되지 않음');
+  await page.locator('[data-close-detail].sl-close').click();
+  // 업무를 모두 실제로 완료했을 때만 만점 + 웃음 + 환호
+  for (const id of ['x2', 'x3', 'x4']) { await page.locator(`[data-lane] [data-toggle="${id}"]`).click(); await settle(200); }
+  g = await gauge();
+  assert.equal(g.face, 'v');
+  await page.locator('[data-lane] [data-toggle="x5"]').click();
+  await page.waitForFunction(() => document.getElementById('face').classList.contains('is-cheer'));
+  g = await gauge();
+  assert.deepEqual([g.ratio, g.face, g.remain], [1, 'smile', '모두 완료']);
+  // 업무 완료를 풀어도 하위 체크는 그대로(서로 자동 연동 없음)
+  assert.deepEqual(savedSubs(db, 'x2').map(sub => sub.done), [true, true, true, true]);
+  assert.deepEqual(h.errors, []);
+  await h.context.close();
+});
+
+test('하위 할 일 숫자는 카드에만: 압축 줄·완료 줄·전체 목록 창에는 없음', { timeout:60000 }, async () => {
+  const db = fixture();
+  const subs = [{ id:'q1', t:'하나', done:true }, { id:'q2', t:'둘', done:false }];
+  for (let i = 0; i < 14; i += 1) db.worklog.tasks.push(task(`w${i}`, { title:`대기 업무 ${i + 1} 길게 적은 업무명`, memo:'메모 한 줄', subs }));
+  db.worklog.tasks.find(item => item.id === 'a8').subs = subs;
+  const h = await setup(browser, { dbs:{ [KEY]:db } });
+  const page = await h.open('worklog', { width:1320, height:900 });
+  assert.equal(await page.locator('[data-lane="wait"]').getAttribute('data-stage'), '3');
+  assert.ok(await page.locator('[data-lane="wait"] .sl-compact').count() > 0);
+  assert.equal(await page.locator('.sl-compact [data-sub-count]').count(), 0);
+  assert.equal(await page.locator('.sl-done-row [data-sub-count]').count(), 0);
+  assert.equal(await page.locator('[data-lane="doing"] [data-task="a1"] [data-sub-count]').textContent(), '2/4');
+  await page.locator('[data-more="wait"]').click();
+  assert.equal(await page.locator('.sl-lane-panel [data-sub-count]').count(), 0);
+  assert.deepEqual(h.errors, []);
+  await h.context.close();
+});
+
+test('하위 할 일 모바일 390: 정보/하위 할 일 전환 · 시안 줄 36px · 입력 16px · 체크 가로 44px · 8개여도 넘침 없음', { timeout:120000 }, async () => {
+  const h = await setup(browser, { viewport:{ width:390, height:900 }, contextOptions:{ isMobile:true, hasTouch:true, deviceScaleFactor:2 } });
+  const db = h.dbs[KEY];
+  const page = await h.open('worklog');
+  assert.deepEqual(await page.evaluate(() => ['is-narrow', 'is-touch'].map(name => document.getElementById('app').classList.contains(name))), [true, true]);
+  await page.evaluate(() => document.fonts.ready);
+  await settle(200);
+  await shot(page, 'subs-mobile-390-board');
+  await page.locator('[data-lane] [data-task="a1"]').tap();
+  await page.locator('.sl-detail.is-tabs').waitFor();
+  assert.deepEqual(await page.locator('[data-detail-tab]').allTextContents(), ['정보', '하위 할 일 2/4']);
+  // 시안: 전환 버튼의 완료/전체는 글자보다 연한 회색
+  const tabColors = await page.locator('[data-detail-tab="subs"]').evaluate(node => [getComputedStyle(node).color, getComputedStyle(node.querySelector('.sl-tab-count')).color]);
+  assert.notEqual(tabColors[0], tabColors[1]);
+  assert.equal(await page.locator('[data-detail-tab="info"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(await page.locator('.sl-subs').isVisible(), false);
+  assert.equal(await page.locator('.sl-detail-info').isVisible(), true);
+  // 버튼 모양은 업무/일상 전환과 같다
+  const look = selector => page.locator(selector).evaluate(node => { const s = getComputedStyle(node); return [s.fontSize, s.fontWeight, s.borderRadius, s.backgroundColor, s.padding]; });
+  assert.deepEqual(await look('[data-detail-tab="info"]'), await look('#modeToggle [data-mode="work"]'));
+  await settle(600);
+  await shot(page, 'subs-mobile-390-info');
+  const infoBox = await panelBox(page);
+  const titleTop = await page.locator('[data-field="title"]').evaluate(node => node.getBoundingClientRect().top);
+  await page.locator('[data-detail-tab="subs"]').tap();
+  await page.waitForFunction(() => document.querySelector('.sl-detail').dataset.tab === 'subs');
+  assert.equal(await page.locator('.sl-detail-info').isVisible(), false);
+  assert.equal(await page.locator('.sl-subs').isVisible(), true);
+  assert.equal(await page.locator('.sl-subs-head').count(), 0, '좁은 폭은 목록만');
+  // 시안: 창 높이는 내용만큼(하위 할 일이 적으면 창이 낮아지고 입력칸 아래에 빈 공간이 없음). 창 안에서 업무명 자리는 같다
+  const fourBox = await panelBox(page);
+  assert.ok(fourBox.height < infoBox.height - 50, JSON.stringify([fourBox.height, infoBox.height]));
+  assert.equal(Math.round(fourBox.y + fourBox.height), Math.round(infoBox.y + infoBox.height), '아래 끝은 그대로');
+  assert.equal(await page.locator('[data-field="title"]').evaluate(node => node.getBoundingClientRect().top) - fourBox.y, titleTop - infoBox.y);
+  const below = await page.evaluate(() => {
+    const panel = document.querySelector('.sl-detail');
+    return Math.round(panel.getBoundingClientRect().bottom - document.querySelector('[data-sub-add]').getBoundingClientRect().bottom) - parseFloat(getComputedStyle(panel).paddingBottom);
+  });
+  assert.ok(Math.abs(below) <= 1, `입력칸 아래 빈 공간 ${below}px`);
+  await settle();
+  await shot(page, 'subs-mobile-390-subs-four');
+  // 시안: 줄 36px 간격 · 글자 14px · 입력칸 36px(글자 16px). 체크 누르는 영역은 가로 44px · 세로 줄 높이 전체, ✕는 항상 보임
+  const metrics = await page.evaluate(() => {
+    const row = document.querySelector('[data-sub="s1"]');
+    const next = document.querySelector('[data-sub="s2"]');
+    const add = document.querySelector('[data-sub-add]');
+    const check = row.querySelector('.sl-check').getBoundingClientRect();
+    const x = row.querySelector('.sl-delete');
+    const xHit = getComputedStyle(x, '::after');
+    return { row:row.getBoundingClientRect().height, pitch:next.getBoundingClientRect().top - row.getBoundingClientRect().top,
+      text:getComputedStyle(row.querySelector('.sl-sub-text')).fontSize,
+      add:[add.getBoundingClientRect().height, getComputedStyle(add).fontSize], x:getComputedStyle(x).opacity,
+      xHit:[x.getBoundingClientRect().width - parseFloat(xHit.left) - parseFloat(xHit.right), x.getBoundingClientRect().height - parseFloat(xHit.top) - parseFloat(xHit.bottom)],
+      check:[check.width, check.height] };
+  });
+  assert.deepEqual(metrics, { row:36, pitch:36, text:'14px', add:[36, '16px'], x:'1', xHit:[44, 36], check:[44, 36] });
+  // 추가 → 8개, 넘침·스크롤 없음
+  const add = page.locator('[data-sub-add]');
+  for (const text of ['모바일 하나', '모바일 둘', '모바일 셋', '모바일 넷']) { await add.fill(text); await add.press('Enter'); }
+  await page.waitForFunction(() => document.querySelectorAll('[data-subs-list] [data-sub]').length === 8);
+  await settle(500);
+  assert.equal(savedSubs(db, 'a1').length, 8);
+  assert.equal(await add.isDisabled(), true);
+  assert.equal(await page.locator('[data-detail-tab="subs"]').textContent(), '하위 할 일 2/8');
+  const sheet = await page.locator('.sl-detail').evaluate(node => ({ scroll:node.scrollHeight - node.clientHeight, top:node.getBoundingClientRect().top, bottom:node.getBoundingClientRect().bottom }));
+  assert.ok(sheet.scroll <= 1 && sheet.top >= 0 && sheet.bottom <= 900, JSON.stringify(sheet));
+  assert.equal((await noOverflow(page)).scroll, false);
+  // 터치: 체크·✕(항상 보임)
+  await page.locator('[data-sub-toggle="s3"]').tap();
+  await page.waitForFunction(() => document.querySelector('[data-sub="s3"]')?.classList.contains('is-done'));
+  await settle();
+  await shot(page, 'subs-mobile-390-subs');
+  await page.locator('[data-sub-edit="s4"]').tap();
+  await page.locator('[data-sub-input="s4"]').waitFor();
+  assert.equal(await page.locator('[data-sub-input="s4"]').evaluate(node => getComputedStyle(node).fontSize), '16px');
+  await page.locator('[data-sub-input="s4"]').press('Escape');
+  await page.locator('[data-sub-delete="s4"]').tap();
+  await page.waitForFunction(() => !document.querySelector('[data-sub="s4"]'));
+  await settle();
+  assert.equal(savedSubs(db, 'a1').length, 7);
+  assert.equal(await add.isDisabled(), false);
+  await page.locator('[data-detail-tab="info"]').tap();
+  assert.equal(await page.locator('.sl-detail-info').isVisible(), true);
+  assert.ok(Math.abs((await panelBox(page)).height - infoBox.height) <= 1, '정보로 돌아오면 원래 높이');
+  assert.deepEqual(h.errors, []);
+  await h.context.close();
+});
+
+test('보드: 글꼴을 받는 중에 맞춘 배치는 글꼴을 받은 뒤 다시 맞춘다(모바일 390 처음 열 때 불필요한 압축 없음)', { timeout:60000 }, async () => {
+  const h = await setup(browser, { viewport:{ width:390, height:900 }, contextOptions:{ isMobile:true, hasTouch:true } });
+  const page = await h.open('worklog');
+  await page.evaluate(() => document.fonts.ready);
+  await settle(200);
+  const stages = () => page.evaluate(() => [...document.querySelectorAll('[data-lane]')].map(node => node.dataset.stage).join(','));
+  const atLoad = await stages();
+  // 크기를 바꿔 다시 그린 배치(글꼴을 다 받은 상태)와 같아야 한다
+  await page.setViewportSize({ width:391, height:900 }); await settle(200);
+  await page.setViewportSize({ width:390, height:900 }); await settle(200);
+  assert.equal(atLoad, await stages());
+  assert.equal(await page.locator('[data-task="a1"] [data-sub-count]').textContent(), '2/4', '카드에 완료/전체가 보임');
+  assert.deepEqual(h.errors, []);
+  await h.context.close();
+});
+
+test('하위 할 일 아이패드 1130(터치): 두 칸 · ✕ 항상 보임 · 8개여도 창 높이 그대로', { timeout:90000 }, async () => {
+  const h = await setup(browser, { viewport:{ width:1130, height:900 }, contextOptions:{ isMobile:true, hasTouch:true, deviceScaleFactor:2 } });
+  const page = await h.open('worklog');
+  assert.equal(await page.evaluate(() => document.getElementById('app').classList.contains('is-touch')), true);
+  await page.locator('[data-task="a1"] .sl-card-title').tap();
+  await page.locator('.sl-detail.is-split').waitFor();
+  const first = await panelBox(page);
+  assert.equal(Math.round(first.width), 820);
+  assert.equal(await page.locator('[data-sub-delete="s1"]').evaluate(node => getComputedStyle(node).opacity), '1');
+  assert.equal(Math.round(await page.locator('[data-sub="s1"]').evaluate(node => node.getBoundingClientRect().height)), 40);
+  const add = page.locator('[data-sub-add]');
+  for (const text of ['패드 하나', '패드 둘', '패드 셋', '패드 넷']) { await add.fill(text); await add.press('Enter'); }
+  await page.waitForFunction(() => document.querySelectorAll('[data-subs-list] [data-sub]').length === 8);
+  await settle(500);
+  assert.equal(Math.round((await panelBox(page)).height), Math.round(first.height));
+  assert.equal((await noOverflow(page)).scroll, false);
+  await shot(page, 'subs-ipad-1130');
+  assert.deepEqual(h.errors, []);
+  await h.context.close();
+});
+
+test('하위 할 일: subs를 모르는 현재 서버에서는 예전 창(420px)·카드 그대로', { timeout:60000 }, async () => {
+  const h = await setup(browser, { legacy:true });
+  const page = await h.open('worklog', { width:1320, height:900 });
+  assert.equal(await page.locator('[data-sub-count]').count(), 0);
+  await page.locator('[data-task="a1"] .sl-card-title').click();
+  await page.locator('.sl-detail').waitFor();
+  assert.equal(Math.round((await panelBox(page)).width), 420);
+  assert.equal(await page.locator('.sl-subs, [data-detail-tab]').count(), 0);
+  assert.equal(await page.locator('.sl-panel-kicker').textContent(), '세부 정보');
+  assert.deepEqual(h.errors, []);
+  await h.context.close();
+});
+
+test('하위 할 일 저장 실패: 공통 오류 안내 후 서버 값으로 되돌린다', { timeout:60000 }, async () => {
+  const h = await setup(browser);
+  const db = h.dbs[KEY];
+  const page = await h.open('worklog', { width:1320, height:900 });
+  await page.locator('[data-task="a1"] .sl-card-title').click();
+  await page.locator('.sl-detail.is-split').waitFor();
+  db.failWrites = true;
+  await page.locator('[data-sub-toggle="s3"]').click();
+  await page.waitForFunction(() => document.getElementById('live').textContent.includes('저장하지 못했어요'));
+  await page.waitForFunction(() => !document.querySelector('[data-sub="s3"]').classList.contains('is-done'));
+  await page.locator('[data-sub-add]').fill('실패할 항목');
+  await page.locator('[data-sub-add]').press('Enter');
+  await settle(600);
+  assert.equal(await page.locator('[data-subs-list] [data-sub]').count(), 4, '서버 값(4개)으로 되돌림');
+  assert.equal(await page.locator('[data-task="a1"] [data-sub-count]').textContent(), '2/4');
+  assert.ok(db.failedWrites >= 2);
+  assert.deepEqual(savedSubs(db, 'a1').map(sub => sub.done), [true, true, false, false]);
+  assert.deepEqual(h.errors.filter(message => !/500|Failed to load resource/.test(message)), []);
   await h.context.close();
 });

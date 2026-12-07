@@ -1,10 +1,11 @@
 // ② 업무일지: 진행중 / 검토 대기 / 예정 3열 보드 + 완료 줄 + 업무 추가.
 // 저장은 기존 Store API(patchWorklogState, 있으면 updateWorklogTaskStatus)만 쓴다.
 import { getMode, onModeChange, paintModeToggle, bindModeToggle, watchWorklog, createWorklogController, taskOps,
-  toggleTarget, escapeHtml, canHover, staleText, failureText } from './sky-lime-common.mjs?v=20261015-sky-lime';
+  toggleTarget, escapeHtml, canHover, staleText, failureText, makeId } from './sky-lime-common.mjs?v=20261207-subs';
 import { worklogToday, addDays, daysBetween, dayLabel, tasksForDay, board, statusOf, isDone, goalNumber, goalIdFor,
   categoryOf, categoryValue, categoriesFor, dueInfo, STATUS_LABEL, LANE_ORDER, STATUS_CHOICES, OTHER_CATEGORY,
-  MAX_CATEGORIES, isDate, orderedTasks, modeOf, weekdayLabel } from './sky-lime-model.mjs?v=20261015-sky-lime';
+  MAX_CATEGORIES, isDate, orderedTasks, modeOf, weekdayLabel, subsOf, subCount, subsSupported, subChange, sameSubs,
+  cleanSubText, SUB_LIMIT, SUB_TEXT_MAX } from './sky-lime-model.mjs?v=20261207-subs';
 
 const WIDE_MIN = 900;
 const DONE_ROWS = 2;
@@ -107,6 +108,11 @@ function dueHtml(task) {
 }
 const gripHtml = () => ui.touch ? '<span class="sl-grip" data-grip aria-hidden="true"><span></span><span></span><span></span><span></span><span></span><span></span></span>' : '';
 
+// 하위 할 일이 있으면 메타 줄 끝에 "· 완료/전체"(같은 회색·크기). 없으면 아무것도 그리지 않는다.
+function subCountHtml(task) {
+  const count = subCount(task);
+  return count ? `<span class="sl-sep">·</span><span data-sub-count>${count.done}/${count.total}</span>` : '';
+}
 function cardHtml(task, showMemo) {
   const number = goalNumber(task);
   const due = dueHtml(task);
@@ -116,7 +122,7 @@ function cardHtml(task, showMemo) {
     + `<div class="sl-card-check">${checkHtml(task)}</div>`
     + `<div class="sl-card-title">${esc(task.title)}</div>`
     + `<div class="sl-card-numcell">${number ? `<span class="sl-num" aria-label="${number}번">${number}</span>` : ''}</div>`
-    + `<div class="sl-card-meta"><span>${esc(categoryOf(task))}</span>${due ? `<span class="sl-sep">·</span>${due}` : ''}</div>`
+    + `<div class="sl-card-meta"><span>${esc(categoryOf(task))}</span>${due ? `<span class="sl-sep">·</span>${due}` : ''}${subCountHtml(task)}</div>`
     + (showMemo && memo ? `<span></span><div class="sl-card-memo" data-memo>${esc(memo)}</div>` : '')
     + '</div>'
     + `<button class="sl-delete sl-card-delete" type="button" data-delete="${esc(task.id)}" aria-label="업무 삭제: ${esc(task.title)}">✕</button>`
@@ -211,8 +217,9 @@ function renderHeader(model) {
 }
 
 // ───────── 진행 게이지 + 캐릭터 ─────────
-// 완료 비율은 기존 그대로 model.done / model.total(그날 업무). 표정: 완료 0개·업무 없음 = 손 흔들기,
-// 1개 이상 = 브이, 전부 완료 = 웃음. 같은 화면(모드·날짜)에서 값이 바뀔 때만 0.3초 이동하고,
+// 완료 비율 = model.progress / model.total(그날 업무). progress는 완료 업무 1 + 미완료 업무의 하위 할 일 체크 비율
+// (하위를 전부 체크해도 업무가 미완료면 1 바로 아래). 표정: 진행 0(업무 없음 포함) = 손 흔들기,
+// 완료 1개 이상 또는 하위 진행 있음 = 브이, 업무 전부 완료 = 웃음. 같은 화면(모드·날짜)에서 값이 바뀔 때만 0.3초 이동하고,
 // 처음 그릴 때·화면이 바뀔 때·크기가 바뀔 때는 바로 그 자리에 둔다.
 const FACE_SIZES = [[1300, 38], [900, 36], [0, 32]];
 let gaugeScreen = null;
@@ -229,7 +236,8 @@ function cheer() {
 function renderGauge(model) {
   const total = model?.total || 0;
   const done = model?.done || 0;
-  const ratio = total ? done / total : 0;
+  const progress = model?.progress || 0;
+  const ratio = total ? Math.min(progress / total, 1) : 0;
   const full = total > 0 && done >= total;
   const size = FACE_SIZES.find(([min]) => app.clientWidth >= min)[1];
   const screen = model ? `${getMode()}|${ui.date}` : null;
@@ -238,8 +246,8 @@ function renderGauge(model) {
   gaugeEl.style.setProperty('--face-size', `${size}px`);
   gaugeEl.style.setProperty('--gauge-ratio', String(ratio));
   // 하늘색 채움은 캐릭터 가운데까지(0개면 없음, 전부 완료면 끝까지).
-  progressEl.style.width = !done ? '0px' : full ? '100%' : `calc((100% - ${size}px) * ${ratio} + ${size / 2}px)`;
-  const face = full ? 'smile' : done ? 'v' : 'wave';
+  progressEl.style.width = !progress ? '0px' : full ? '100%' : `calc((100% - ${size}px) * ${ratio} + ${size / 2}px)`;
+  const face = full ? 'smile' : progress > 0 ? 'v' : 'wave';
   faceImgs.forEach(img => img.classList.toggle('is-on', img.dataset.face === face));
   faceEl.classList.toggle('is-ready', Boolean(model));
   if (live && full && !gaugeFull) cheer();
@@ -267,6 +275,15 @@ function renderBoard(model) {
     lanesEl.innerHTML = LANE_ORDER.map(status => `<section class="sl-lane" data-lane="${status}" data-drop="${status}" aria-label="${STATUS_LABEL[status]}"></section>`).join('');
     LANE_ORDER.forEach(status => fitLane(lanesEl.querySelector(`[data-lane="${status}"]`), status, model.lanes[status]));
   } else fitStacked(lanesEl, model);
+  refitAfterFonts();
+}
+// 글꼴을 받는 중에 잰 배치는 실제 글꼴과 높이가 달라 필요 이상으로 압축될 수 있다.
+// 그때 맞춘 보드는 글꼴을 다 받은 뒤 한 번 다시 맞춘다(위젯 크기는 그대로라 ResizeObserver가 다시 부르지 않음).
+let fontRefit = false;
+function refitAfterFonts() {
+  if (fontRefit || document.fonts?.status !== 'loading') return;
+  fontRefit = true;
+  document.fonts.ready.then(() => { fontRefit = false; boardSignature = ''; render(); });
 }
 
 // 보드에 보이는 값이 같으면 다시 그리지 않는다. 노션에서 처음 누를 때 포커스로 다시 읽기가 일어나도
@@ -274,7 +291,7 @@ function renderBoard(model) {
 let boardSignature = '';
 function boardKey(model) {
   if (!model) return JSON.stringify(['empty', controller.loaded, failureText(controller.error)]);
-  const pick = task => [task.id, task.title, statusOf(task), task.due, task.proj, task.goalId, task.memo, task.order, isCarry(task)];
+  const pick = task => [task.id, task.title, statusOf(task), task.due, task.proj, task.goalId, task.memo, task.order, isCarry(task), subCount(task)];
   return JSON.stringify([ui.wide, ui.touch, today, app.clientWidth, app.clientHeight,
     LANE_ORDER.map(status => model.lanes[status].map(pick)), model.lanes.done.map(pick)]);
 }
@@ -349,19 +366,39 @@ function statusChips(task) {
   const current = statusOf(task);
   return STATUS_CHOICES.map(status => chip(current === status, `data-pick-status="${status}"`, STATUS_LABEL[status])).join('');
 }
+// 세부 정보 창 배치
+//  plain: 서버가 하위 할 일(subs)을 아직 돌려주지 않을 때. 예전 창 그대로(폭 420).
+//  split: 넓은 폭. 왼쪽 기존 내용 / 오른쪽 300px 하위 할 일(간격 36px, 구분선·박스 없음). 달력은 왼쪽만 바뀐다.
+//  tabs : 좁은 폭(바텀시트). "세부 정보" 자리에 정보 / 하위 할 일 전환. 하위 할 일이면 업무명 아래에 목록만.
+function detailLayout() {
+  if (!subsSupported(controller.view())) return 'plain';
+  return ui.wide ? 'split' : 'tabs';
+}
+function detailTabsHtml(task) {
+  const tab = ui.detail.tab;
+  const count = subCount(task);
+  const button = (value, label) => `<button class="sl-seg-button${tab === value ? ' is-on' : ''}" type="button" data-detail-tab="${value}" aria-pressed="${tab === value}">${label}</button>`;
+  return `<div class="sl-seg" role="group" aria-label="정보/하위 할 일 전환">${button('info', '정보')}${button('subs', `하위 할 일${count ? ` <span class="sl-tab-count">${count.done}/${count.total}</span>` : ''}`)}</div>`;
+}
+function detailHeadHtml(task, layout) {
+  const close = '<button class="sl-close" type="button" data-close-detail>닫기</button>';
+  if (ui.detail.view === 'calendar') return `<div class="sl-panel-head"><button class="sl-back" type="button" data-cal-back>‹ 마감일</button>${close}</div>`;
+  const left = layout === 'tabs' ? `<div data-detail-tabs>${detailTabsHtml(task)}</div>` : '<span class="sl-panel-kicker">세부 정보</span>';
+  return `<div class="sl-panel-head">${left}${close}</div>`;
+}
 function detailMainHtml(task) {
-  return '<div class="sl-panel-head"><span class="sl-panel-kicker">세부 정보</span><button class="sl-close" type="button" data-close-detail>닫기</button></div>'
-    + '<div class="sl-detail-main">'
+  return '<div class="sl-detail-main">'
     + `<input class="sl-detail-title" data-field="title" maxlength="240" placeholder="업무명" aria-label="업무명" autocomplete="off" value="${esc(task.title)}">`
+    + '<div class="sl-detail-info">'
     + `<div class="sl-field"><span class="sl-field-label">번호</span><div class="sl-chips" data-chips="number">${numberChips(task)}</div></div>`
     + `<div class="sl-field"><div class="sl-field-head" data-chips-head="category">${categoryHead()}</div><div class="sl-chips" data-chips="category">${categoryChips(task)}</div></div>`
     + `<div class="sl-field"><span class="sl-field-label">마감일</span><div class="sl-chips" data-chips="due">${dueChips(task)}</div></div>`
     + `<div class="sl-field"><span class="sl-field-label">상태</span><div class="sl-chips" data-chips="status">${statusChips(task)}</div></div>`
     + `<div class="sl-field"><span class="sl-field-label">메모</span><input class="sl-detail-memo" data-field="memo" maxlength="4000" placeholder="한 줄 메모" aria-label="메모" autocomplete="off" value="${esc(task.memo || '')}"></div>`
     + '<div class="sl-detail-foot"><button class="sl-text-button" type="button" data-detail-delete>삭제</button></div>'
-    + '</div>';
+    + '</div></div>';
 }
-function calendarHtml(task) {
+function calendarInnerHtml(task) {
   const month = ui.detail.calMonth;
   const [year, monthNumber] = month.split('-').map(Number);
   const first = `${month}-01`;
@@ -378,49 +415,199 @@ function calendarHtml(task) {
     cells.push(`<button class="${classes.join(' ')}" type="button" data-pick-date="${date}" aria-label="${dayLabel(date)}" aria-pressed="${task.due === date}">${day}</button>`);
   }
   const thisMonth = today.slice(0, 7);
-  return '<div class="sl-cal">'
-    + '<div class="sl-panel-head"><button class="sl-back" type="button" data-cal-back>‹ 마감일</button><button class="sl-close" type="button" data-close-detail>닫기</button></div>'
-    + '<div class="sl-cal-nav">'
+  return '<div class="sl-cal-nav">'
     + (month !== thisMonth ? '<button class="sl-cal-today" type="button" data-cal-this>오늘</button>' : '')
     + `<button class="sl-cal-arrow" type="button" data-cal-shift="-1" aria-label="이전 달">‹</button><span class="sl-cal-month">${year}년 ${monthNumber}월</span><button class="sl-cal-arrow" type="button" data-cal-shift="1" aria-label="다음 달">›</button>`
     + '</div>'
-    + `<div class="sl-cal-grid">${['일', '월', '화', '수', '목', '금', '토'].map(label => `<span class="sl-cal-week">${label}</span>`).join('')}${cells.join('')}</div>`
+    + `<div class="sl-cal-grid">${['일', '월', '화', '수', '목', '금', '토'].map(label => `<span class="sl-cal-week">${label}</span>`).join('')}${cells.join('')}</div>`;
+}
+
+// ───────── 하위 할 일 (세부 정보 창 오른쪽 칸 / 좁은 폭의 하위 할 일 보기) ─────────
+const SUB_ADD_HINT = '하위 할 일 추가';
+const SUB_FULL_HINT = `${SUB_LIMIT}개까지 넣을 수 있어요`;
+function subsHeadHtml(task) {
+  const count = subCount(task);
+  return `<span class="sl-field-label">하위 할 일</span>${count ? `<span class="sl-subs-count">${count.done}/${count.total}</span>` : ''}`;
+}
+function subRowHtml(sub) {
+  const id = esc(sub.id);
+  const editing = ui.detail?.subEdit === sub.id;
+  const text = editing
+    ? `<input class="sl-sub-input" data-sub-input="${id}" maxlength="${SUB_TEXT_MAX}" value="${esc(sub.t)}" aria-label="하위 할 일 고치기" autocomplete="off" enterkeyhint="done">`
+    : `<span class="sl-sub-text" data-sub-edit="${id}" role="button" tabindex="0" aria-label="${esc(sub.t)} 고치기">${esc(sub.t)}</span>`;
+  return `<div class="sl-sub${sub.done ? ' is-done' : ''}" data-sub="${id}">`
+    + `<button class="sl-check${sub.done ? ' is-on' : ''}" type="button" role="checkbox" aria-checked="${sub.done}" data-sub-toggle="${id}" aria-label="${sub.done ? '완료 취소' : '완료 표시'}: ${esc(sub.t)}"><span class="sl-check-box"></span></button>`
+    + text
+    + `<button class="sl-delete" type="button" data-sub-delete="${id}" aria-label="하위 할 일 삭제: ${esc(sub.t)}">✕</button>`
     + '</div>';
 }
+function subsHtml(task, layout) {
+  const full = subsOf(task).length >= SUB_LIMIT;
+  return '<div class="sl-subs" data-subs role="group" aria-label="하위 할 일">'
+    + (layout === 'split' ? '<div class="sl-subs-head" data-subs-head></div>' : '')
+    + '<div class="sl-subs-list" data-subs-list></div>'
+    + `<input class="sl-sub-add" data-sub-add maxlength="${SUB_TEXT_MAX}" placeholder="${full ? SUB_FULL_HINT : SUB_ADD_HINT}" aria-label="하위 할 일 추가" autocomplete="off" enterkeyhint="enter"${full ? ' disabled' : ''}>`
+    + '</div>';
+}
+// 마지막으로 그린 내용과 다를 때만 다시 그린다(누르는 중인 버튼이 바뀌어 클릭이 사라지지 않게).
+function paintHtml(element, html) {
+  if (!element || element.dataset.painted === html) return;
+  element.innerHTML = html;
+  element.dataset.painted = html;
+}
+// 목록은 줄 단위로 맞춘다. 바뀐 줄만 새로 그려서, 다른 줄의 ✕·체크를 누르는 중이거나 고치는 중인 줄이 사라지지 않는다.
+function paintSubList(list, subs) {
+  const active = document.activeElement;
+  const rows = new Map([...list.children].map(row => [row.dataset.sub, row]));
+  subs.forEach((sub, index) => {
+    let row = rows.get(sub.id);
+    rows.delete(sub.id);
+    const html = subRowHtml(sub);
+    // 고치고 있는 줄은 다른 곳에서 바뀌어도 그대로 둔다(입력 중인 글자를 지키기).
+    const typing = row && ui.detail?.subEdit === sub.id && row.contains(active) && active.matches('[data-sub-input]');
+    if (!typing && (!row || row.dataset.painted !== html)) {
+      const holder = document.createElement('div');
+      holder.innerHTML = html;
+      const fresh = holder.firstElementChild;
+      fresh.dataset.painted = html;
+      if (row) {
+        // 키보드로 누르던 버튼은 새 줄의 같은 버튼으로 포커스를 옮긴다.
+        const focusKey = row.contains(active) ? ['subToggle', 'subDelete', 'subEdit'].find(key => key in active.dataset) : null;
+        row.replaceWith(fresh);
+        if (focusKey) [...fresh.querySelectorAll('button, [tabindex]')].find(element => focusKey in element.dataset)?.focus();
+      }
+      row = fresh;
+    }
+    if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null);
+  });
+  rows.forEach(row => row.remove());
+}
+function paintSubs(panel, task) {
+  const root = panel?.querySelector('[data-subs]');
+  if (!root) return;
+  const subs = subsOf(task);
+  paintHtml(root.querySelector('[data-subs-head]'), subsHeadHtml(task));
+  paintSubList(root.querySelector('[data-subs-list]'), subs);
+  const add = root.querySelector('[data-sub-add]');
+  const full = subs.length >= SUB_LIMIT;
+  add.disabled = full;
+  add.placeholder = full ? SUB_FULL_HINT : SUB_ADD_HINT;
+  paintHtml(panel.querySelector('[data-detail-tabs]'), detailTabsHtml(task));
+}
+const findSub = (taskId, subId) => subsOf(findTask(taskId)).find(sub => sub.id === subId) || null;
+// 바꿀 내용이 있을 때만 저장한다(같은 내용 다시 저장 금지).
+function submitSubs(change) {
+  const task = findTask(ui.detail?.id);
+  if (!task || sameSubs(change(subsOf(task)), subsOf(task))) return false;
+  return controller.submit(taskOps.subs(task.id, change));
+}
+function addSub(input) {
+  const task = findTask(ui.detail?.id);
+  const t = cleanSubText(input.value);
+  if (!task || !t || subsOf(task).length >= SUB_LIMIT) return;
+  if (submitSubs(subChange.add({ id:makeId(), t }))) {
+    input.value = '';
+    ui.detail.subDraft = '';
+    announce('하위 할 일을 추가했어요.');
+  }
+}
+function startSubEdit(subId) {
+  const detail = ui.detail;
+  const panel = detailLayer.querySelector('.sl-detail');
+  if (!detail || !panel || controller.readOnly() || !findSub(detail.id, subId)) return;
+  const current = panel.querySelector('[data-sub-input]');
+  if (current) commitSubEdit(current);
+  detail.subEdit = subId;
+  paintSubs(panel, findTask(detail.id));
+  const input = [...panel.querySelectorAll('[data-sub-input]')].find(element => element.dataset.subInput === subId);
+  if (!input) return;
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+}
+// Enter·바깥 클릭 = 저장(다 지우면 삭제), Esc = 취소. 글자가 같으면 저장하지 않는다.
+function commitSubEdit(input, { cancel = false, refocus = false } = {}) {
+  const detail = ui.detail;
+  const subId = input.dataset.subInput;
+  if (!detail || detail.subEdit !== subId) return;
+  detail.subEdit = null;
+  if (!cancel) submitSubs(subChange.text(subId, input.value));
+  const panel = detailLayer.querySelector('.sl-detail');
+  const task = findTask(detail.id);
+  if (panel && task) paintSubs(panel, task);
+  if (!refocus || !panel) return;
+  const row = [...panel.querySelectorAll('[data-sub-edit]')].find(element => element.dataset.subEdit === subId);
+  (row || panel.querySelector('[data-sub-add]:not(:disabled)'))?.focus();
+}
+function deleteSub(button) {
+  const subId = button.dataset.subDelete;
+  const row = button.closest('[data-sub]');
+  const run = () => submitSubs(subChange.remove(subId));
+  if (!controller.readOnly() && window.widgetMotion?.close && row) window.widgetMotion.close(row, run);
+  else run();
+}
+// 좁은 폭: 정보 ↔ 하위 할 일. 창(바텀시트)이 줄어들어 덜컹거리지 않게 지금까지의 높이 아래로는 줄이지 않는다.
+function switchDetailTab(tab) {
+  const detail = ui.detail;
+  const panel = detailLayer.querySelector('.sl-detail');
+  if (!detail || !panel || detail.tab === tab) return;
+  // 시안: 창 높이는 보이는 탭의 내용만큼(하위 할 일이 적으면 창이 낮아진다)
+  detail.tab = tab;
+  panel.dataset.tab = tab;
+  paintHtml(panel.querySelector('[data-detail-tabs]'), detailTabsHtml(findTask(detail.id)));
+}
+
 function renderDetail(full) {
   const task = findTask(ui.detail?.id);
   if (!task) { closeDetail(); return; }
+  const detail = ui.detail;
+  const layout = detailLayout();
   let panel = detailLayer.querySelector('.sl-detail');
-  if (full || !panel) {
-    const height = ui.detail.view === 'calendar' && panel ? panel.offsetHeight : 0;
+  if (full || !panel || detail.layout !== layout) {
+    // 달력으로 바꿀 때는 지금 창 높이를 그대로 쓴다.
+    const height = detail.view === 'calendar' && panel ? panel.offsetHeight : 0;
+    // 창 전체를 다시 그리면 고치던 하위 할 일 입력칸이 사라지므로 고치기 상태를 푼다(보기를 바꿀 때는 먼저 저장한다).
+    detail.subEdit = null;
+    if (layout !== 'tabs') detail.tab = 'info';
+    if (detail.view === 'calendar') detail.tab = 'info';
+    detail.layout = layout;
+    const calendar = detail.view === 'calendar';
+    const left = calendar ? `<div class="sl-cal">${calendarInnerHtml(task)}</div>` : detailMainHtml(task);
+    const body = layout === 'plain' ? left
+      : `<div class="sl-detail-cols"><div class="sl-detail-left">${left}</div>${subsHtml(task, layout)}</div>`;
+    const classes = ['sl-panel', 'sl-detail', layout === 'plain' ? '' : `is-${layout}`, calendar ? 'is-cal' : ''].filter(Boolean).join(' ');
     detailLayer.innerHTML = '<div class="sl-overlay is-detail" data-close-detail></div>'
-      + `<section class="sl-panel sl-detail" role="dialog" aria-modal="true" aria-label="세부 정보">${ui.detail.view === 'calendar' ? calendarHtml(task) : detailMainHtml(task)}</section>`;
+      + `<section class="${classes}" role="dialog" aria-modal="true" aria-label="세부 정보" data-tab="${detail.tab}">${detailHeadHtml(task, layout)}${body}</section>`;
     panel = detailLayer.querySelector('.sl-detail');
     panel.style.height = height ? `${height}px` : '';
+    const add = panel.querySelector('[data-sub-add]');
+    if (add && detail.subDraft) add.value = detail.subDraft;
+    paintSubs(panel, task);
     return;
   }
-  if (ui.detail.view === 'calendar') {
-    const height = panel.style.height;
-    panel.innerHTML = calendarHtml(task);
-    panel.style.height = height;
+  if (detail.view === 'calendar') {
+    const calendar = panel.querySelector('.sl-cal');
+    if (calendar) calendar.innerHTML = calendarInnerHtml(task);
+    paintSubs(panel, task);
     return;
   }
   // 입력 중인 칸은 건드리지 않고 선택 칸만 다시 그린다.
   const swap = (selector, html) => { const element = panel.querySelector(selector); if (element && element.innerHTML !== html) element.innerHTML = html; };
   swap('[data-chips="number"]', numberChips(task));
   // 새 구분을 입력하는 동안에는 입력칸을 다시 그리지 않는다.
-  if (!(ui.detail.catAdding && panel.querySelector('[data-cat-input]'))) swap('[data-chips="category"]', categoryChips(task));
+  if (!(detail.catAdding && panel.querySelector('[data-cat-input]'))) swap('[data-chips="category"]', categoryChips(task));
   swap('[data-chips-head="category"]', categoryHead());
   swap('[data-chips="due"]', dueChips(task));
   swap('[data-chips="status"]', statusChips(task));
   for (const input of panel.querySelectorAll('[data-field]')) {
     if (document.activeElement !== input) input.value = task[input.dataset.field] || '';
   }
+  paintSubs(panel, task);
 }
 function openDetail(id) {
   closeLanePanel();
   hideTip();
-  ui.detail = { id:String(id), view:'main', calMonth:null, catAdding:false, catEditing:false, catDraft:'' };
+  ui.detail = { id:String(id), view:'main', calMonth:null, catAdding:false, catEditing:false, catDraft:'',
+    layout:null, tab:'info', subEdit:null, subDraft:'' };
   renderDetail(true);
 }
 function closeDetail() {
@@ -440,6 +627,8 @@ function commitDetailInputs() {
   const task = findTask(ui.detail?.id);
   if (!panel || !task) return;
   for (const input of panel.querySelectorAll('[data-field]')) commitInput(input, task);
+  const editing = panel.querySelector('[data-sub-input]');
+  if (editing) commitSubEdit(editing);
 }
 function commitInput(input, task = findTask(ui.detail?.id)) {
   if (!task) return;
@@ -604,6 +793,18 @@ app.addEventListener('click', event => {
 function handleDetailClick(target) {
   const detail = ui.detail;
   const id = detail.id;
+  const tab = target.closest('[data-detail-tab]');
+  if (tab) { switchDetailTab(tab.dataset.detailTab); return; }
+  const subToggle = target.closest('[data-sub-toggle]');
+  if (subToggle) {
+    const sub = findSub(id, subToggle.dataset.subToggle);
+    if (sub) submitSubs(subChange.done(sub.id, !sub.done));
+    return;
+  }
+  const subDelete = target.closest('[data-sub-delete]');
+  if (subDelete) { deleteSub(subDelete); return; }
+  const subEdit = target.closest('[data-sub-edit]');
+  if (subEdit) { startSubEdit(subEdit.dataset.subEdit); return; }
   const pickNumber = target.closest('[data-pick-number]');
   if (pickNumber) { setField(id, { goalId:goalIdFor(Number(pickNumber.dataset.pickNumber)) }); return; }
   const pickCat = target.closest('[data-pick-cat]');
@@ -674,9 +875,11 @@ app.addEventListener('change', event => {
 });
 app.addEventListener('focusout', event => {
   if (event.target.matches('[data-cat-input]')) commitCategory(event.target);
+  if (event.target.matches('[data-sub-input]')) commitSubEdit(event.target);
 });
 app.addEventListener('input', event => {
   if (event.target.matches('[data-cat-input]') && ui.detail) ui.detail.catDraft = event.target.value;
+  if (event.target.matches('[data-sub-add]') && ui.detail) ui.detail.subDraft = event.target.value;
 });
 app.addEventListener('keydown', event => {
   if (event.isComposing || event.keyCode === 229) return;
@@ -686,6 +889,14 @@ app.addEventListener('keydown', event => {
     if (event.key === 'Escape') { event.preventDefault(); ui.detail.catAdding = false; ui.detail.catDraft = ''; renderDetail(false); }
     return;
   }
+  if (target.matches('[data-sub-input]')) {
+    if (event.key === 'Enter') { event.preventDefault(); commitSubEdit(target, { refocus:true }); }
+    if (event.key === 'Escape') { event.preventDefault(); commitSubEdit(target, { cancel:true, refocus:true }); }
+    return;
+  }
+  // 하위 할 일 추가: Enter로 추가하고 커서는 그대로 둔다. Esc는 다른 칸처럼 창을 닫는다(입력 중인 글자는 저장하지 않음).
+  if (target.matches('[data-sub-add]') && event.key === 'Enter') { event.preventDefault(); addSub(target); return; }
+  if (target.matches('[data-sub-edit]') && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); startSubEdit(target.dataset.subEdit); return; }
   if (target.matches('[data-field]') && event.key === 'Enter') { event.preventDefault(); target.blur(); return; }
   if (event.key === 'Escape') {
     if (ui.detail) { closeDetail(); return; }
@@ -702,7 +913,7 @@ function addTask() {
   if (!title || !controller.view()) return;
   const task = {
     id:timeId(), mode:getMode(), date:ui.date, proj:'', q:null, title, due:null, start:null, end:null,
-    progress:null, est:null, status:'wait', done:false, doneAt:null, goalId:null, memo:'', rolledFrom:null, progressTouched:false
+    progress:null, est:null, status:'wait', done:false, doneAt:null, goalId:null, memo:'', rolledFrom:null, progressTouched:false, subs:[]
   };
   if (controller.submit(taskOps.add(task))) {
     inputEl.value = '';
