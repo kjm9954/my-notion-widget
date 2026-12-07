@@ -293,7 +293,7 @@ test("요청 수 상한에 걸리면 최근 날짜부터 읽고, 나머지는 �
   // 크론으로 이어서
   for (let run = 0; run < 5; run += 1) {
     const waits = [];
-    await worker.scheduled({ cron: "*/30 * * * *" }, env, { waitUntil: promise => waits.push(promise) });
+    await worker.scheduled({ cron: run % 2 ? "0 1-13/2 * * SAT,SUN" : "*/30 0-11 * * MON-FRI" }, env, { waitUntil: promise => waits.push(promise) });
     await Promise.all(waits);
   }
   const done = JSON.parse(kv.map.get("index:v1"));

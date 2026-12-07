@@ -12,9 +12,9 @@ NOTION_DATABASE_ID = "3f9b993c8a6180a180c7dbc6927835e3"
 NOTION_DATA_SOURCE_ID = "3f9b993c-8a61-80bd-851e-000bf5cc87ab"
 NOTION_READING_DATA_SOURCE_ID = "519b993c-8a61-8222-b574-073c2e3ab536"
 
-# 30분마다 색인 갱신
+# UTC 기준. 한국 시간 월~금 09:00~20:30(30분마다), 토·일 10:00~22:00(2시간마다).
 [triggers]
-crons = ["*/30 * * * *"]
+crons = ["*/30 0-11 * * MON-FRI", "0 1-13/2 * * SAT,SUN"]
 
 # 색인 저장소. `npx wrangler kv namespace create SEARCH_INDEX`가 알려주는 id로 바꾼다.
 [[kv_namespaces]]

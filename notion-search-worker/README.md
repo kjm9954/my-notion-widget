@@ -23,7 +23,7 @@
 - `source=reading` 검색만 새 응답(`id`, `url`, 일치 본문 조각 포함)을 사용합니다. 읽기 색인도 운영의 이어받기 엔진을 재사용하되 KV `index:reading:v1`로 격리합니다. 회의록은 `index:v1` 그대로입니다.
 - 추가 vars: `NOTION_READING_DATA_SOURCE_ID = 519b993c-8a61-8222-b574-073c2e3ab536`. 기존 실제 KV ID를 공식 읽기 API로 확인해 설정했고 `keep_vars=true`로 운영 전용 변수를 보존합니다. 기존 secret·KV·cron은 바꾸지 않습니다.
 - 운영 조회에서 Library 키가 기존 검색 인증으로 403이어서, 사용자 승인 후 **독서 검색 전용 secret `READING_ALLOWED_W`**를 추가했습니다. `source=reading`의 `/search`·`/reindex`에만 적용하며 기존 회의록 `ALLOWED_W`는 유지합니다. 별도 secret이 없는 기존 설치는 `ALLOWED_W`로 동작합니다. 키 값은 코드·문서에 남기지 않습니다.
-- 매 cron의 기본 45회 요청은 **회의록 우선, 사용 후 남은 예산만 독서**에 씁니다. 재시도·목록 요청도 포함합니다. 회의록을 늦추지 않지만 대량 변경/최초 색인/오류 때 독서의 반영은 30분을 넘길 수 있습니다. 정상적인 소량 변경은 다음 30분 cron + KV 캐시 최대 1분입니다.
+- 매 Cron의 기본 45회 요청은 **회의록 우선, 사용 후 남은 예산만 독서**에 씁니다. 재시도·목록 요청도 포함합니다. 소량 변경은 보통 다음 예약 실행 후 KV 캐시 최대 1분 내에 반영됩니다. 대량 변경·최초 색인·오류 때는 여러 차례 실행이 필요할 수 있습니다.
 - 최초 버전은 `child_database`를 읽지 않았고 부모 책의 수정 시각만 확인했습니다. 11/10부터 위 하위 트리 방식으로 확장했습니다. Store quotes 검색은 그대로 병행합니다.
 
 ### 기존 환경 배포와 첫 독서 색인
@@ -51,7 +51,7 @@ npx wrangler deploy
 `sky-lime/Worklog/calendar-search.html`(캘린더 검색 위젯)이 부르는 **검색 전용 Cloudflare Worker**입니다.
 
 - 기존 `notion-widget` Worker·D1과 완전히 분리되어 있습니다. 저장소 루트의 `worker.js`·`wrangler.toml`과 상관없습니다.
-- 노션 회의록 DB를 30분마다 읽어 KV에 색인을 만들고, 위젯은 이 색인으로 검색합니다.
+- 자동 색인은 한국 시간 평일 09:00~20:30에 30분마다, 주말 10:00~22:00에 2시간마다 갱신합니다. 그 밖의 시간에도 기존 색인 검색과 수동 `/reindex`는 가능합니다.
 - 노션에는 **읽기 요청만** 보냅니다(목록 조회·블록 읽기). 쓰기 요청은 없습니다.
 
 ## 파일
@@ -59,7 +59,7 @@ npx wrangler deploy
 | 파일 | 내용 |
 | --- | --- |
 | `worker.js` | 색인 갱신(Cron·수동)과 검색 API |
-| `wrangler.toml` | Worker 이름 `notion-search`, KV `SEARCH_INDEX`, Cron 30분, DB·데이터 소스 ID |
+| `wrangler.toml` | Worker 이름 `notion-search`, KV `SEARCH_INDEX`, 평일·주말 Cron, DB·데이터 소스 ID |
 | `test/worker.test.mjs` | 노션 응답을 흉내 낸 테스트 데이터로 색인·검색 단위 테스트 |
 
 ## 설정
@@ -105,7 +105,7 @@ curl.exe -X POST "https://notion-search.wldnjsdkk.workers.dev/reindex?w=<인스�
 ```
 
 - 한 번 갱신할 때 노션 요청을 최대 45번만 씁니다(무료 플랜의 요청당 하위 요청 50개 안쪽). 그래서 페이지가 많으면 첫 색인은 여러 번에 나눠 끝납니다.
-- 직접 다시 부르지 않아도 30분마다 Cron이 남은 페이지를 이어서 읽습니다.
+- 직접 다시 부르지 않아도 다음 예약 시간에 Cron이 남은 페이지를 이어서 읽습니다.
 - 본문을 아직 못 읽은 페이지도 제목으로는 바로 검색됩니다.
 - 유료 플랜이면 `wrangler.toml`의 `[vars]`에 `MAX_NOTION_REQUESTS = "900"`처럼 올려서 한 번에 끝낼 수 있습니다.
 
