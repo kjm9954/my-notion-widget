@@ -19,6 +19,7 @@ import {
   updateReadingBook,
   updateReadingQuote,
 } from "./reading-notion.js";
+import { stableJson, withKvKeyLock } from "./kv-write-policy.mjs";
 
 const PUBLIC_WIDGET_BASE_URL = "https://kjm9954.github.io/my-notion-widget";
 const OAUTH_STATE_TTL_SECONDS = 600;
@@ -635,9 +636,11 @@ export default {
 
       if (path === "/api/worklog/state" && request.method === "GET") {
         try {
-          const state = await loadWorklogState(env);
-          if (typeof context?.waitUntil === "function") context.waitUntil(cacheWorklogSnapshot(env, state));
-          else await cacheWorklogSnapshot(env, state);
+          const effects = {};
+          const state = await loadWorklogState(env, effects);
+          const backup = cacheWorklogSnapshot(env, state, effects.changed ? "rollover" : "bootstrap", !effects.changed);
+          if (typeof context?.waitUntil === "function") context.waitUntil(backup);
+          else await backup;
           return json({ ok: true, data: state });
         } catch (error) {
           const fallback = await worklogReadFallback(json, path, request.method, env, worklogInstanceId(env), error);
@@ -648,9 +651,13 @@ export default {
 
       if (path === "/api/worklog/patch" && request.method === "POST") {
         const patch = await request.json();
-        const state = await patchWorklogState(env, patch);
-        if (typeof context?.waitUntil === "function") context.waitUntil(cacheWorklogSnapshot(env, state));
-        else await cacheWorklogSnapshot(env, state);
+        const effects = {};
+        const state = await patchWorklogState(env, patch, effects);
+        if (effects.changed) {
+          const backup = cacheWorklogSnapshot(env, state, "changed-patch");
+          if (typeof context?.waitUntil === "function") context.waitUntil(backup);
+          else await backup;
+        }
         return json({ ok: true, data: state });
       }
 
@@ -990,6 +997,7 @@ async function startNotionInstall(request, env) {
   requireNotionInstallEnv(env, ["KV", "NOTION_CLIENT_ID", "NOTION_REDIRECT_URI"]);
   const state = randomUrlSafeId(32);
   const requestUrl = new URL(request.url);
+  console.log("kv-write oauth-state: login-start");
   await env.KV.put(`oauth-state:${state}`, JSON.stringify({
     createdAt: Date.now(),
     returnTo: requestUrl.searchParams.get("return_to") || "",
@@ -1022,6 +1030,7 @@ async function finishNotionInstall(request, env) {
   if (!stateRaw) {
     return notionInstallPage("설치 실패", "<p>연결 요청이 만료됐습니다. 위젯에서 다시 시작해주세요.</p>", 400);
   }
+  console.log("kv-write oauth-state: login-consumed-delete");
   await env.KV.delete(stateKey);
 
   const token = await exchangeNotionInstallCode(env, code);
@@ -1647,9 +1656,30 @@ function isD1DailyReadLimit(error) {
   return /exceeded D1's free tier daily row read limit/i.test(String(error?.message || error || ""));
 }
 
-async function cacheWorklogSnapshot(env, state, instanceId = worklogInstanceId(env)) {
+async function cacheWorklogSnapshot(env, state, reason, onlyIfMissing = false) {
   if (!env.KV) return;
-  await env.KV.put(worklogSnapshotCacheKey(instanceId), JSON.stringify(normalizeWorklogState(state)));
+  const key = worklogSnapshotCacheKey(worklogInstanceId(env));
+  return withKvKeyLock(env.KV, key, async () => {
+    try {
+      const raw = await env.KV.get(key);
+      if (onlyIfMissing && raw) return;
+      const previous = typeof raw === "string" ? safeParse(raw, null) : raw;
+      // A slower GET/patch must not overwrite a newer completed backup.
+      if (previous && Number(previous.revision) >= Number(state.revision)) return;
+      if (previous && worklogContent(previous) === worklogContent(state)) return;
+      console.log(`kv-write worklog-snapshot: ${reason}`);
+      await env.KV.put(key, JSON.stringify(normalizeWorklogState(state)));
+    } catch {
+      // D1 is authoritative. Never turn a successful D1 operation into a failed
+      // save, and never retry this best-effort backup in the same operation.
+      console.error("worklog-backup-write-failed");
+    }
+  });
+}
+
+function worklogContent(state) {
+  const { revision, ...content } = normalizeWorklogState(state);
+  return stableJson(content);
 }
 
 async function loadCachedWorklogSnapshot(env, instanceId) {
@@ -1780,8 +1810,9 @@ async function bumpWorklogRevisionStatement(env, instanceId, now) {
   ).bind(instanceId, now);
 }
 
-async function patchWorklogState(env, rawPatch) {
+async function patchWorklogState(env, rawPatch, effects = null) {
   await ensureWorklogRows(env);
+  const before = effects ? worklogContent(await readWorklogRows(env)) : null;
   const patch = rawPatch && typeof rawPatch === "object" ? rawPatch : {};
   const instanceId = worklogInstanceId(env);
   const now = Date.now();
@@ -1865,7 +1896,9 @@ async function patchWorklogState(env, rawPatch) {
     const current = await loadSetting(env, "worklogMeta", worklogMeta(defaultWorklogState()));
     await saveSetting(env, "worklogMeta", worklogMeta({ ...current, ...patch.meta, tasks: [] }));
   }
-  return readWorklogRows(env);
+  const state = await readWorklogRows(env);
+  if (effects) effects.changed = before !== worklogContent(state);
+  return state;
 }
 
 async function mergeLegacyWorklogState(env, rawState) {
@@ -1889,7 +1922,7 @@ async function mergeLegacyWorklogState(env, rawState) {
   return readWorklogRows(env);
 }
 
-async function loadWorklogState(env) {
+async function loadWorklogState(env, effects = null) {
   const state = await readWorklogRows(env);
   const rolled = rollWorklogState(state);
   if (!rolled.changed) return state;
@@ -1898,7 +1931,7 @@ async function loadWorklogState(env) {
     const previous = before.get(task.id);
     return previous && (previous.date !== task.date || previous.rolledFrom !== task.rolledFrom);
   });
-  return patchWorklogState(env, { upserts: moved, meta: worklogMeta(rolled.state) });
+  return patchWorklogState(env, { upserts: moved, meta: worklogMeta(rolled.state) }, effects);
 }
 
 function normalizeImportantCalendarState(raw) {

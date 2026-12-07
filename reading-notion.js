@@ -1,9 +1,10 @@
 import { NOTION_API_VERSION } from "./schedule-core.js";
+import { putKvIfChanged } from "./kv-write-policy.mjs";
 
 const LIBRARY_CACHE_KEY = "reading:notion:library:v2";
 const NESTED_QUOTES_CACHE_KEY = "reading:notion:nested-quotes:v2";
 const LIBRARY_CACHE_MS = 5_000;
-const NESTED_QUOTES_REFRESH_MS = 60_000;
+const NESTED_QUOTES_REFRESH_MS = 6 * 60 * 60_000;
 const NESTED_BOOK_BATCH_SIZE = 2;
 const LIFE_CYCLE_STATUSES = new Set(["구입 전", "읽는 중", "재독", "중도포기", "완독", "정리 완료"]);
 const KEEP_STATUSES = new Set(["소장", "구독서비스", "인생책"]);
@@ -15,8 +16,16 @@ const STATUS_TO_NOTION = Object.freeze({
   owned: "소장",
 });
 
-let libraryInFlight = null;
-let nestedQuotesInFlight = null;
+const readingRuntimes = new WeakMap();
+function readingRuntime(env) {
+  const owner = env.KV || env;
+  let scopes = readingRuntimes.get(owner);
+  if (!scopes) { scopes = new Map(); readingRuntimes.set(owner, scopes); }
+  const key = `${env.NOTION_READING_BOOKS_DATA_SOURCE_ID}:${env.NOTION_READING_QUOTES_DATA_SOURCE_ID}`;
+  if (!scopes.has(key)) scopes.set(key, { generation: 0, invalidated: false, library: null,
+    libraryInFlight: null, nestedInFlight: null, nested: null, sweep: null });
+  return scopes.get(key);
+}
 
 export function notionReadingConfig(env) {
   const config = {
@@ -313,28 +322,49 @@ async function kvGet(env, key) {
   try { return env.KV ? await env.KV.get(key, "json") : null; } catch (_) { return null; }
 }
 
-async function kvPut(env, key, value) {
-  try { if (env.KV) await env.KV.put(key, JSON.stringify(value), { expirationTtl: 3600 }); } catch (_) {}
+const byId = values => [...(values || [])].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+function coverIdentity(value) {
+  try {
+    const url = new URL(value);
+    if (url.searchParams.has("X-Amz-Signature")) { url.search = ""; return url.href; }
+  } catch { /* Empty/non-URL covers keep their existing representation. */ }
+  return value;
+}
+function libraryContent(value) {
+  return { books: byId(value?.data?.books).map(book => ({ ...book, cover: coverIdentity(book.cover) })),
+    quotes: byId(value?.data?.quotes?.filter(q => q.source !== "nested-database")) };
+}
+function nestedContent(value) {
+  return Object.fromEntries(Object.entries(value?.quotesByBook || {}).map(([id, quotes]) => [id, byId(quotes)]));
 }
 
-async function kvDelete(env, key) {
-  try { if (env.KV) await env.KV.delete(key); } catch (_) {}
+async function nestedState(env) {
+  const runtime = readingRuntime(env);
+  if (!runtime.nested) runtime.nested = await kvGet(env, NESTED_QUOTES_CACHE_KEY)
+    || { signature: "", nextIndex: 0, completedAt: 0, quotesByBook: {}, dataSourceIdsByBook: {} };
+  return runtime.nested;
 }
 
-async function loadNestedQuotes(env, config, books, fresh) {
+async function loadNestedQuotes(env, config, inputBooks) {
+  const runtime = readingRuntime(env), books = byId(inputBooks);
   const signature = books.map(book => book.id).join(":");
-  const cached = await kvGet(env, NESTED_QUOTES_CACHE_KEY);
-  const state = cached?.signature === signature && cached?.quotesByBook && cached?.dataSourceIdsByBook
-    ? cached
-    : { signature, nextIndex:0, completedAt:0, quotesByBook:{}, dataSourceIdsByBook:{} };
-  const complete = books.every(book => Object.hasOwn(state.quotesByBook, book.id));
-  if (!fresh && complete && state.completedAt && Date.now() - state.completedAt < NESTED_QUOTES_REFRESH_MS) {
-    return books.flatMap(book => state.quotesByBook[book.id] || []);
+  const cached = await nestedState(env);
+  const published = () => books.flatMap(book => runtime.nested.quotesByBook?.[book.id] || []);
+  const complete = books.every(book => Object.hasOwn(cached.quotesByBook || {}, book.id));
+  if (!runtime.sweep && cached.signature === signature && complete && cached.completedAt
+      && Date.now() - cached.completedAt < NESTED_QUOTES_REFRESH_MS) return published();
+  if (!runtime.sweep || runtime.sweep.signature !== signature) {
+    // A sweep may span requests to stay within the Notion/subrequest budget.
+    // Partial results stay in memory; only the completed snapshot is published.
+    runtime.sweep = { signature, nextIndex: 0, completedAt: 0, quotesByBook: {},
+      dataSourceIdsByBook: { ...(cached.dataSourceIdsByBook || {}) } };
   }
+  const state = structuredClone(runtime.sweep);
 
   const start = Math.max(0, Math.min(books.length - 1, Number(state.nextIndex) || 0));
   const batch = books.slice(start, start + NESTED_BOOK_BATCH_SIZE);
-  const unresolved = batch.filter(book => !Array.isArray(state.dataSourceIdsByBook[book.id]) || !state.dataSourceIdsByBook[book.id].length);
+  // Rediscover once per sweep so a newly added/deleted quote database is visible.
+  const unresolved = batch;
   const bookBlocks = await mapInBatches(unresolved, async book => ({
     book,
     blocks: await listBlockChildren(config, book.id),
@@ -367,9 +397,15 @@ async function loadNestedQuotes(env, config, books, fresh) {
 
   const nextIndex = start + batch.length;
   state.nextIndex = nextIndex >= books.length ? 0 : nextIndex;
-  if (state.nextIndex === 0) state.completedAt = Date.now();
-  await kvPut(env, NESTED_QUOTES_CACHE_KEY, state);
-  return books.flatMap(book => state.quotesByBook[book.id] || []);
+  if (state.nextIndex === 0) {
+    state.completedAt = Date.now();
+    runtime.nested = state;
+    runtime.sweep = null;
+    // Do not duplicate nested quote updates in the library KV key.
+    await putKvIfChanged(env.KV, NESTED_QUOTES_CACHE_KEY, state, nestedContent, "completed-sweep-changed");
+    if (runtime.library?.data) runtime.library.data = withNested(runtime.library.data, published());
+  } else runtime.sweep = state;
+  return published();
 }
 
 export function mergeReadingQuotes(structured, nested) {
@@ -394,9 +430,13 @@ function sortBooks(books) {
 }
 
 async function cachedNestedQuotes(env, books) {
-  const cached = await kvGet(env, NESTED_QUOTES_CACHE_KEY);
+  const cached = await nestedState(env);
   if (!cached?.quotesByBook) return null;
   return books.flatMap(book => cached.quotesByBook[book.id] || []);
+}
+
+function withNested(data, nested) {
+  return { ...data, quotes: mergeReadingQuotes((data.quotes || []).filter(q => q.source !== "nested-database"), nested) };
 }
 
 function readingLibraryData(books, structured, nested) {
@@ -409,15 +449,26 @@ function readingLibraryData(books, structured, nested) {
 }
 
 function refreshNestedQuotes(env, config, books) {
-  if (nestedQuotesInFlight) return nestedQuotesInFlight;
-  const pending = loadNestedQuotes(env, config, books, false).finally(() => {
-    if (nestedQuotesInFlight === pending) nestedQuotesInFlight = null;
+  const runtime = readingRuntime(env);
+  if (runtime.nestedInFlight) return runtime.nestedInFlight;
+  const pending = loadNestedQuotes(env, config, books).finally(() => {
+    if (runtime.nestedInFlight === pending) runtime.nestedInFlight = null;
   });
-  nestedQuotesInFlight = pending;
+  runtime.nestedInFlight = pending;
   return pending;
 }
 
+async function publishLibrary(env, data, generation) {
+  const runtime = readingRuntime(env);
+  if (runtime.generation !== generation) return;
+  runtime.library = { fetchedAt: Date.now(), data };
+  runtime.invalidated = false;
+  const stored = { ...runtime.library, data: { ...data, quotes: data.quotes.filter(q => q.source !== "nested-database") } };
+  await putKvIfChanged(env.KV, LIBRARY_CACHE_KEY, stored, libraryContent, "library-content-changed");
+}
+
 async function fetchReadingLibrary(env, fresh, options = {}) {
+  const generation = readingRuntime(env).generation;
   const config = notionReadingConfig(env);
   const [bookPages, quotePages] = await Promise.all([
     queryDataSource(config, config.booksDataSourceId),
@@ -429,29 +480,45 @@ async function fetchReadingLibrary(env, fresh, options = {}) {
     const cachedNested = await cachedNestedQuotes(env, books);
     if (cachedNested) {
       const data = readingLibraryData(books, structured, cachedNested);
-      await kvPut(env, LIBRARY_CACHE_KEY, { fetchedAt:Date.now(), data });
+      await publishLibrary(env, data, generation);
       options.waitUntil(refreshNestedQuotes(env, config, books).catch(() => {}));
       return data;
     }
   }
-  const nested = await loadNestedQuotes(env, config, books, fresh);
+  const nested = await refreshNestedQuotes(env, config, books);
   const data = readingLibraryData(books, structured, nested);
-  await kvPut(env, LIBRARY_CACHE_KEY, { fetchedAt: Date.now(), data });
+  await publishLibrary(env, data, generation);
   return data;
 }
 
 export async function loadReadingLibrary(env, options = {}) {
-  const fresh = options?.fresh === true;
-  const cached = await kvGet(env, LIBRARY_CACHE_KEY);
+  const runtime = readingRuntime(env);
+  const fresh = options?.fresh === true || runtime.invalidated;
+  let cached = runtime.library;
+  if (!cached && !fresh) {
+    cached = await kvGet(env, LIBRARY_CACHE_KEY);
+    if (cached?.data) {
+      const nested = await cachedNestedQuotes(env, cached.data.books || []);
+      // Preserve object identity when no nested migration/hydration is needed.
+      if (nested?.length || cached.data.quotes?.some(q => q.source === "nested-database")) {
+        cached = { ...cached, data: withNested(cached.data, nested || []) };
+      }
+      runtime.library = cached;
+    }
+  }
   if (!fresh && cached?.fetchedAt && Date.now() - cached.fetchedAt < LIBRARY_CACHE_MS && cached?.data) return cached.data;
-  let pending = !fresh ? libraryInFlight : null;
+  let pending = runtime.libraryInFlight;
   if (!pending) {
     pending = fetchReadingLibrary(env, fresh, options).finally(() => {
-      if (libraryInFlight === pending) libraryInFlight = null;
+      if (runtime.libraryInFlight === pending) runtime.libraryInFlight = null;
     });
-    if (!fresh) libraryInFlight = pending;
+    runtime.libraryInFlight = pending;
   }
-  if (!fresh && cached?.data && typeof options?.waitUntil === "function") {
+  // KV deliberately has no sliding expiry. Never serve an old signed image URL
+  // indefinitely just to avoid a content-identical put; read a fresh URL instead.
+  const oldSignedCover = cached?.data?.books?.some(book => coverIdentity(book.cover) !== book.cover)
+    && Date.now() - Number(cached.fetchedAt || 0) >= 60 * 60_000;
+  if (!fresh && cached?.data && !oldSignedCover && typeof options?.waitUntil === "function") {
     options.waitUntil(pending.catch(() => {}));
     return cached.data;
   }
@@ -459,9 +526,12 @@ export async function loadReadingLibrary(env, options = {}) {
 }
 
 export async function invalidateReadingLibrary(env, options = {}) {
-  libraryInFlight = null;
-  await kvDelete(env, LIBRARY_CACHE_KEY);
-  if (options?.nested === true) await kvDelete(env, NESTED_QUOTES_CACHE_KEY);
+  const runtime = readingRuntime(env);
+  runtime.generation++;
+  runtime.invalidated = true;
+  runtime.library = null;
+  runtime.libraryInFlight = null;
+  if (options?.nested === true) { runtime.nested = null; runtime.sweep = null; }
 }
 
 function statusProperty(statuses) {
