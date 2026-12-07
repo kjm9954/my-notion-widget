@@ -1,6 +1,6 @@
 // sky-lime 위젯 공통: 업무/일상 전환 동기화, 기존 Store API 연결, 공통 마크업.
 // 실제 데이터는 window.Store만 사용한다. localStorage에는 업무/일상 선택값만 둔다.
-import { withStatus, uncheckStatus, statusOf, supportsReview, storableStatus } from './sky-lime-model.mjs?v=20261015-sky-lime';
+import { withStatus, uncheckStatus, statusOf, supportsReview, storableStatus, subsOf, sameSubs } from './sky-lime-model.mjs?v=20261207-subs';
 
 export const Store = window.Store;
 
@@ -134,6 +134,19 @@ export const taskOps = {
       send:async state => {
         const task = findTask(state, id);
         return task && statusOf(task) !== status ? changeTaskStatus(task, status) : state;
+      }
+    };
+  },
+  // 하위 할 일 변경: change(현재 목록) → 다음 목록. 직전 서버 상태에 같은 변경을 적용해 업무 전체를 저장하고,
+  // 결과가 서버 값과 같으면 저장하지 않는다.
+  subs(id, change) {
+    return {
+      apply:state => mapTask(state, id, task => ({ ...task, subs:change(subsOf(task)) })),
+      send:async state => {
+        const task = findTask(state, id);
+        if (!task) return state;
+        const next = change(subsOf(task));
+        return sameSubs(next, task.subs) ? state : upsertTask({ ...task, subs:next });
       }
     };
   },

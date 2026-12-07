@@ -203,6 +203,61 @@
     .sl-detail-foot { display: flex; justify-content: space-between; align-items: center; padding-top: 2px; }
     .sl-text-button { height: 28px; margin-left: -8px; padding: 0 8px; border: 0; border-radius: var(--sl-r-chip); background: transparent; color: var(--sl-hint); font-size: 13px; }
 
+    /* 하위 할 일: 넓은 폭은 두 칸(왼쪽 기존 내용 · 오른쪽 300px, 간격 36px만으로 구분), 좁은 폭은 정보/하위 할 일 전환 */
+    .sl-detail.is-split { width: 820px; }
+    .sl-detail.is-cal:not(.is-split) { gap: 10px; }
+    .sl-detail-cols { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 14px; }
+    .sl-detail.is-split .sl-detail-cols { display: grid; grid-template-columns: minmax(0, 1fr) 300px; grid-template-rows: minmax(0, 1fr); column-gap: 36px; }
+    .sl-detail-left { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+    .sl-detail.is-cal .sl-detail-left { flex: 1 1 auto; }
+    .sl-detail-info { display: flex; flex-direction: column; gap: 14px; }
+    .sl-detail.is-tabs[data-tab="info"] .sl-subs, .sl-detail.is-tabs[data-tab="subs"] .sl-detail-info { display: none; }
+    .sl-subs { min-width: 0; align-self: start; display: flex; flex-direction: column; }
+    .sl-detail.is-tabs .sl-subs { align-self: stretch; }
+    .sl-subs-head { height: 14px; display: flex; align-items: center; gap: 6px; line-height: 14px; }
+    .sl-subs-count { color: var(--sl-quiet); font-size: 12px; }
+    .sl-subs-list { display: flex; flex-direction: column; gap: 2px; margin-top: 5px; }
+    .sl-subs-list:empty { display: none; }
+    .sl-detail.is-tabs .sl-subs-list { margin-top: 0; }
+    .sl-sub { flex: none; position: relative; height: 34px; display: flex; align-items: center; gap: 9px; }
+    .sl-sub-text {
+      flex: 1; min-width: 0; overflow: hidden; color: var(--sl-text); font-size: 14px; line-height: 1.4;
+      white-space: nowrap; text-overflow: ellipsis; cursor: text; outline: none; border-radius: 4px;
+    }
+    .sl-sub.is-done .sl-sub-text { color: var(--sl-faint); text-decoration: line-through; }
+    .sl-sub-text:focus-visible { box-shadow: 0 0 0 1.5px var(--sl-dot); }
+    .sl-sub-input {
+      flex: 1; min-width: 0; height: 30px; margin-left: -7px; padding: 0 6px; border: 1px solid var(--sl-line-focus);
+      border-radius: var(--sl-r-chip); background: var(--sl-surface); color: var(--sl-text); font-size: 14px; outline: none;
+    }
+    .sl-root .sl-sub-input:hover, .sl-root .sl-sub-input:focus { border-color: var(--sl-line-focus); }
+    .sl-sub-add {
+      width: 100%; height: 36px; margin-top: 7px; padding: 0 12px; border: 1px solid transparent; border-radius: var(--sl-r-row);
+      background: var(--sl-field); color: var(--sl-text); font-size: 14px; outline: none;
+    }
+    .sl-detail.is-tabs .sl-subs-list:empty + .sl-sub-add { margin-top: 0; }
+    .sl-root .sl-sub-add:focus { background: var(--sl-surface); border-color: var(--sl-line-focus); }
+    .sl-sub-add:disabled { cursor: default; }
+    @media (hover: hover) {
+      .sl-sub .sl-delete { opacity: 0; pointer-events: none; }
+      .sl-sub:hover .sl-delete, .sl-sub:focus-within .sl-delete { opacity: 1; pointer-events: auto; }
+    }
+    /* 터치: ✕ 항상 표시. 두 칸(아이패드)은 줄 40px로 8개여도 창이 길어지지 않게 */
+    .sl-worklog.is-touch .sl-sub { height: 40px; }
+    .sl-worklog.is-touch .sl-sub-add { height: 40px; }
+    .sl-worklog.is-touch .sl-sub .sl-check { width: 40px; height: 40px; margin: -11px; }
+    .sl-worklog.is-touch .sl-sub .sl-delete::after { inset: -12px; }
+    /* 좁은 폭(모바일) 시안: 줄 36px 간격 · 글자 14px · 입력칸 36px. 체크·✕는 가로 44px, 세로는 줄 높이 전체(옆 줄과 겹치지 않게).
+       입력 글자만 16px(아이폰 자동 확대 방지) */
+    .sl-worklog.is-narrow.is-touch .sl-subs-list { gap: 0; }
+    .sl-worklog.is-narrow.is-touch .sl-sub { height: 36px; }
+    .sl-worklog.is-narrow.is-touch .sl-sub .sl-check { width: 44px; height: 36px; margin: -9px -13px; }
+    .sl-worklog.is-narrow.is-touch .sl-sub .sl-delete::after { inset: -8px -12px; }
+    .sl-worklog.is-narrow.is-touch .sl-sub-add { height: 36px; margin-top: 12px; }
+    .sl-worklog.is-narrow.is-touch .sl-sub-input, .sl-worklog.is-narrow.is-touch .sl-sub-add { font-size: 16px; }
+    .sl-worklog.is-touch .sl-detail .sl-seg-button::after { inset: -10px -1px; }
+    .sl-tab-count { color: var(--sl-hint); }
+
     .sl-cal { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
     .sl-back { height: 28px; margin-left: -8px; padding: 0 8px; border: 0; border-radius: var(--sl-r-chip); background: transparent; color: var(--sl-sub); font-size: 13px; font-weight: 600; }
     .sl-cal-nav { display: flex; align-items: center; justify-content: center; gap: 2px; }
@@ -284,6 +339,6 @@
     <div class="sl-sr" id="live" aria-live="polite"></div>
   </main>
   <script src="../../widget-frame.js?v=20260930-mobile-layout"></script>
-  <script type="module" src="worklog-sky-lime.mjs?v=20261015-face"></script>
+  <script type="module" src="worklog-sky-lime.mjs?v=20261207-subs"></script>
 </body>
 </html>
