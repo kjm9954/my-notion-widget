@@ -622,6 +622,7 @@
       let pendingServerState = null;
       let saveQueue = Promise.resolve();
       let activeDayKey = localDateKey(todayDate());
+      let savedRollDay = ''; // 이 화면이 이월을 저장한 마지막 날
       let timeTitleMeasurement = null;
       let localRevision = 0;
       let syncRequestId = 0;
@@ -666,10 +667,11 @@
         return `${year}-W${String(week).padStart(2, '0')}`;
       }
 
+      // 서버와 같은 하루: 기기 시간대와 상관없이 서울 오전 6시에 바뀐다. 서로 다르면 이월 저장을 주고받으며 되풀이한다.
+      // 돌려주는 값은 그 날짜의 기기 시간 정오(이 파일의 다른 날짜 계산과 같은 모양).
       function todayDate(reference = new Date()) {
-        const now = new Date(reference);
-        if (now.getHours() < DAY_ROLLOVER_HOUR) now.setDate(now.getDate() - 1);
-        return new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12);
+        const seoul = new Date(new Date(reference).getTime() + (9 - DAY_ROLLOVER_HOUR) * 60 * 60 * 1000);
+        return new Date(seoul.getUTCFullYear(), seoul.getUTCMonth(), seoul.getUTCDate(), 12);
       }
 
       function defaultState() {
@@ -940,7 +942,8 @@
         const currentWorkDay = localDateKey(clampDateToMode(currentDate,'work'));
         const currentWeek = isoWeekKey(currentDate);
         const fresh = readState();
-        const dayChanged = fresh.lastRollDay !== currentDay;
+        // 기기 시계가 서버와 몇 분 달라도 되풀이하지 않게: 이월 날짜를 되돌리지 않고, 같은 날은 한 번만 저장한다.
+        const dayChanged = fresh.lastRollDay < currentDay && savedRollDay !== currentDay;
         let moved = 0;
         fresh.tasks = fresh.tasks.map(task => {
           const targetDay = task.mode === 'work' ? currentWorkDay : currentDay;
@@ -957,7 +960,7 @@
           return true;
         }
         fresh.lastRollWeek = currentWeek;
-        fresh.lastRollDay = currentDay;
+        fresh.lastRollDay = savedRollDay = currentDay;
         fresh.lastRollCount = dayChanged ? moved : fresh.lastRollCount + moved;
         if (dayChanged || moved) fresh.bannerDismissedDay = '';
         return persist(fresh);

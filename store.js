@@ -540,11 +540,22 @@ function isRecentCache(path, cached) {
     && todayStr(new Date(cached.validatedAt - offset)) === todayStr(new Date(Date.now() - offset));
 }
 
+// 업무일지를 어느 위젯이 읽는지 서버 기록(worklog-read)에서 구분한다. 페이지 주소의 ?w= 키는 빼고
+// 파일 경로만 Referer로 보낸다. 서버로 가는 요청 수와 간격은 그대로다.
+function readOptions(url) {
+  const options = { cache:"no-store" };
+  try {
+    const page = new URL(window.location.href);
+    if (!/^https?:$/.test(page.protocol) || !new URL(url).pathname.startsWith("/api/worklog/")) return options;
+    return { ...options, referrer:page.origin + page.pathname, referrerPolicy:"no-referrer-when-downgrade" };
+  } catch (_) { return options; }
+}
+
 async function fetchSharedRead(url) {
   // A stalled read must release the lock so a later retry/write can proceed.
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
-  try { return await parseApiResponse(await fetch(url, { cache:"no-store", signal:controller.signal })); }
+  try { return await parseApiResponse(await fetch(url, { ...readOptions(url), signal:controller.signal })); }
   finally { clearTimeout(timer); }
 }
 
@@ -571,7 +582,7 @@ function requestFresh(path, url, cachedPromise, options = {}) {
     try {
       await assertServerAvailable();
       const shared = sharedReadAge(path) > 0;
-      const read = address => shared ? fetchSharedRead(address) : fetch(address, { cache:"no-store" }).then(parseApiResponse);
+      const read = address => shared ? fetchSharedRead(address) : fetch(address, readOptions(address)).then(parseApiResponse);
       const cached = shared ? await readCached(url, true) : await cachedPromise;
       if (shared && isRecentCache(path, cached)) return cached.data;
       let data;

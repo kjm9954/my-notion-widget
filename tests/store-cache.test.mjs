@@ -642,3 +642,55 @@ test('서버의 업무 대체 스냅샷은 fresh 성공이 아닌 이전 데이�
   const forbidden=createStore(async()=>Response.json({ok:false,error:'forbidden'},{status:403}),persisted,{coalesce:true,now:()=>now});
   await assert.rejects(forbidden.loadWorklogState({fresh:true}),error=>error.status===403&&error.cachedData===undefined);
 });
+
+test('기존 업무일지 위젯도 저장해 둔 목록이 있으면 revision만 확인하고, 바뀐 때만 전체를 한 번 읽는다', async () => {
+  const persisted = new Map(); let revision = 1; const paths = [];
+  const fetch = async url => {
+    const path = new URL(url).pathname; paths.push(path);
+    return Response.json({ ok:true, data:path.endsWith('/revision') ? {revision,day:fixtureDay}
+      : {revision,lastRollDay:fixtureDay,tasks:[]} });
+  };
+  const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+  await createStore(fetch, persisted).loadWorklogState();
+  assert.deepEqual(paths, ['/api/worklog/state']);
+  const store = createStore(fetch, persisted);
+  for (let i = 0; i < 3; i++) { await store.loadWorklogState(); await settle(); }
+  assert.deepEqual(paths.slice(1), Array(3).fill('/api/worklog/revision'));
+  revision = 2; paths.length = 0;
+  await store.loadWorklogState(); await settle();
+  assert.deepEqual(paths, ['/api/worklog/revision', '/api/worklog/state']);
+  assert.equal((await store.loadWorklogState()).revision, 2);
+});
+
+test('화면이 숨겨져 있으면 업무일지 주기 확인·포커스에도 서버를 부르지 않는다', async () => {
+  const document = createTrackedDocument([]); document.hidden = true;
+  document.currentScript = { hasAttribute:name => name === 'data-store-coalesce' };
+  let calls = 0;
+  const store = createStore(async () => { calls++; return Response.json({ok:true,data:{revision:1,lastRollDay:fixtureDay,tasks:[]}}); }, new Map(), { document });
+  store.watch(() => store.loadWorklogState({ fresh:true }), 120000);
+  store.__runIntervals(); store.__event('focus');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(calls, 0);
+  document.hidden = false; store.__runIntervals();
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(calls, 1);
+});
+
+test('업무일지 읽기에는 파일 경로만 Referer로 보내고 주소의 키는 보내지 않는다', async () => {
+  const href = 'https://kjm9954.github.io/my-notion-widget/Worklog/worklog.html?w=w_abcdefghijklmnopqrstuvwx#top';
+  for (const coalesce of [true, false]) {
+    const seen = [];
+    const fetch = async (url, options) => {
+      seen.push([new URL(url).pathname, options]);
+      return Response.json({ok:true,data:{revision:1,lastRollDay:fixtureDay,tasks:[],items:[]}});
+    };
+    const store = createStore(fetch, new Map(), { href, coalesce });
+    await store.loadWorklogState({ fresh:true }); await store.loadNotesState();
+    const [[path, worklog], [, notes]] = seen;
+    assert.equal(path, '/api/worklog/state');
+    assert.equal(worklog.referrer, 'https://kjm9954.github.io/my-notion-widget/Worklog/worklog.html');
+    assert.equal(worklog.referrerPolicy, 'no-referrer-when-downgrade');
+    assert.equal(worklog.cache, 'no-store');
+    assert.equal('referrer' in notes, false);
+  }
+});

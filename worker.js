@@ -82,7 +82,10 @@ export default {
           meta = await loadRawSetting(env, instanceMetaKey(rawInstanceId), null);
         } catch (error) {
           const fallback = await worklogReadFallback(json, path, request.method, env, rawInstanceId, error);
-          if (fallback) return fallback;
+          if (fallback) {
+            logWorklogRead(request, path, false);
+            return fallback;
+          }
           throw error;
         }
         if (!meta) return json({ ok: false, error: "unknown widget instance" }, 404);
@@ -623,29 +626,31 @@ export default {
       // ───────── 업무일지 ─────────
       if (path === "/api/worklog/revision" && request.method === "GET") {
         try {
-          return json({ ok: true, data: {
-            revision: await loadWorklogRevision(env),
-            day: seoulDateKey(Date.now() - 6 * 60 * 60 * 1000),
-          } });
+          return json({ ok: true, data: { revision: await loadWorklogRevision(env), day: worklogDay() } });
         } catch (error) {
           const fallback = await worklogReadFallback(json, path, request.method, env, worklogInstanceId(env), error);
           if (fallback) return fallback;
           throw error;
+        } finally {
+          logWorklogRead(request, path, false);
         }
       }
 
       if (path === "/api/worklog/state" && request.method === "GET") {
+        const effects = {};
         try {
-          const effects = {};
           const state = await loadWorklogState(env, effects);
-          const backup = cacheWorklogSnapshot(env, state, effects.changed ? "rollover" : "bootstrap", !effects.changed);
-          if (typeof context?.waitUntil === "function") context.waitUntil(backup);
-          else await backup;
+          // 전체를 읽은 때만 백업을 확인한다(이월 저장, 또는 백업이 아예 없을 때 첫 저장).
+          if (effects.full) {
+            await backupWorklogState(env, context, state, effects.changed ? "rollover" : "bootstrap", !effects.changed);
+          }
           return json({ ok: true, data: state });
         } catch (error) {
           const fallback = await worklogReadFallback(json, path, request.method, env, worklogInstanceId(env), error);
           if (fallback) return fallback;
           throw error;
+        } finally {
+          logWorklogRead(request, path, effects.full === true);
         }
       }
 
@@ -653,37 +658,41 @@ export default {
         const patch = await request.json();
         const effects = {};
         const state = await patchWorklogState(env, patch, effects);
-        if (effects.changed) {
-          const backup = cacheWorklogSnapshot(env, state, "changed-patch");
-          if (typeof context?.waitUntil === "function") context.waitUntil(backup);
-          else await backup;
-        }
+        if (effects.changed) await backupWorklogState(env, context, state, "changed-patch");
         return json({ ok: true, data: state });
       }
 
       if (path === "/api/worklog/state" && request.method === "POST") {
-        const state = normalizeWorklogState(await request.json());
-        return json({ ok: true, data: await mergeLegacyWorklogState(env, state) });
+        const effects = {};
+        const state = await mergeLegacyWorklogState(env, normalizeWorklogState(await request.json()), effects);
+        if (effects.changed) await backupWorklogState(env, context, state, "changed-merge");
+        return json({ ok: true, data: state });
       }
 
       if (path === "/api/worklog/view" && request.method === "POST") {
         const body = await request.json();
-        const state = await loadWorklogState(env);
-        state.workView = body?.view === "memo" ? "memo" : "time";
-        return json({ ok: true, data: await patchWorklogState(env, { meta: worklogMeta(state) }) });
+        const effects = {};
+        const meta = worklogMeta(await loadWorklogState(env, effects));
+        meta.workView = body?.view === "memo" ? "memo" : "time";
+        const state = await patchWorklogState(env, { meta }, effects);
+        if (effects.changed) await backupWorklogState(env, context, state, "changed-view");
+        return json({ ok: true, data: state });
       }
 
       if (path === "/api/worklog/column-split" && request.method === "POST") {
         const body = await request.json();
         const mode = body?.mode === "life" ? "life" : "work";
-        const state = await loadWorklogState(env);
+        const effects = {};
+        const meta = worklogMeta(await loadWorklogState(env, effects));
         const value = Number(body?.value);
         const minimum = mode === "life" ? 0.25 : 0.2;
         const maximum = mode === "life" ? 0.75 : 0.82;
-        state.columnSplit[mode] = Number.isFinite(value)
-          ? Math.min(maximum, Math.max(minimum, value))
-          : state.columnSplit[mode];
-        return json({ ok: true, data: await patchWorklogState(env, { meta: worklogMeta(state) }) });
+        if (Number.isFinite(value)) {
+          meta.columnSplit = { ...meta.columnSplit, [mode]: Math.min(maximum, Math.max(minimum, value)) };
+        }
+        const state = await patchWorklogState(env, { meta }, effects);
+        if (effects.changed) await backupWorklogState(env, context, state, "changed-column-split");
+        return json({ ok: true, data: state });
       }
 
       // ───────── 중요 업무 ─────────
@@ -1324,11 +1333,14 @@ function settingStorageKey(env, key) {
 }
 
 async function saveRawSetting(env, key, value) {
-  const now = new Date().toISOString();
-  await env.DB.prepare(
+  await saveRawSettingStatement(env, key, value).run();
+}
+
+function saveRawSettingStatement(env, key, value) {
+  return env.DB.prepare(
     `INSERT INTO widget_settings (key, value, updatedAt) VALUES (?, ?, ?)
      ON CONFLICT(key) DO UPDATE SET value=excluded.value, updatedAt=excluded.updatedAt`
-  ).bind(key, JSON.stringify(value), now).run();
+  ).bind(key, JSON.stringify(value), new Date().toISOString());
 }
 
 function cleanText(value, max, trim = true) {
@@ -1652,8 +1664,78 @@ function worklogSnapshotCacheKey(instanceId) {
   return `worklog-snapshot:${instanceId || "legacy"}`;
 }
 
+// 업무일지의 하루는 서울 오전 6시에 바뀐다.
+function worklogDay(now = Date.now()) {
+  return seoulDateKey(now - 6 * 60 * 60 * 1000);
+}
+
+// 누가 얼마나 자주 읽는지 보는 기록. 주소의 키(?w=)와 업무 내용은 남기지 않는다.
+function logWorklogRead(request, path, full) {
+  const client = /Mozilla\//.test(request.headers.get("User-Agent") || "") ? "브라우저" : "기타";
+  console.log(`worklog-read ${path} ${refererFileName(request)} ${client} ${full ? "full" : "skip"}`);
+}
+
+function refererFileName(request) {
+  const referer = request.headers.get("Referer");
+  if (!referer) return "no-referer";
+  try {
+    const name = new URL(referer).pathname.split("/").pop();
+    if (!name) return "origin-only"; // 브라우저가 파일 경로를 빼고 도메인만 보낸 경우
+    return /^[\w-]{1,80}(\.[\w-]{1,20}){1,3}$/.test(name) ? name : "other";
+  } catch {
+    return "other";
+  }
+}
+
+// 바뀐 게 없으면 업무 행을 읽지 않기 위한 마지막 결과. DB 바인딩별 → 인스턴스별 { revision, lastRollDay, state }.
+// 여기 담긴 state는 여러 요청이 함께 쓰므로 고치지 않는다.
+const WORKLOG_MEMORY_LIMIT = 20;
+const worklogMemories = new WeakMap();
+
+function worklogMemory(env) {
+  let memory = worklogMemories.get(env.DB);
+  if (!memory) worklogMemories.set(env.DB, memory = new Map());
+  return memory;
+}
+
+// 오늘 이월이 끝난 상태만 기억한다. 옮길 업무가 남아 있으면 기억하지 않고 false → 다음 읽기가 전체를 읽고 이월한다.
+function rememberWorklogState(env, state) {
+  const memory = worklogMemory(env);
+  const instanceId = worklogInstanceId(env);
+  memory.delete(instanceId);
+  if (rollWorklogState(state).changed) return false;
+  memory.set(instanceId, { revision: state.revision, lastRollDay: state.lastRollDay, state });
+  if (memory.size > WORKLOG_MEMORY_LIMIT) memory.delete(memory.keys().next().value);
+  return true;
+}
+
+// D1의 지금 revision과 오늘 날짜가 모두 같은 결과만 돌려준다: 메모리 → KV 백업. 없으면 null(= 전체 읽기).
+// KV는 지역마다 최대 1분쯤 늦을 수 있지만, 그때는 revision이 달라 쓰이지 않는다.
+async function unchangedWorklogState(env, revision) {
+  const instanceId = worklogInstanceId(env);
+  const day = worklogDay();
+  const recent = worklogMemory(env).get(instanceId);
+  if (recent && recent.revision === revision && recent.lastRollDay === day) return recent.state;
+  if (!env.KV) return null;
+  try {
+    const raw = await env.KV.get(worklogSnapshotCacheKey(instanceId));
+    if (!raw) return null;
+    const snapshot = normalizeWorklogState(safeParse(raw, null));
+    if (snapshot.revision !== revision || snapshot.lastRollDay !== day) return null;
+    return rememberWorklogState(env, snapshot) ? snapshot : null;
+  } catch {
+    return null; // KV를 못 읽어도 D1에서 읽으면 된다
+  }
+}
+
 function isD1DailyReadLimit(error) {
   return /exceeded D1's free tier daily row read limit/i.test(String(error?.message || error || ""));
+}
+
+async function backupWorklogState(env, context, state, reason, onlyIfMissing = false) {
+  const backup = cacheWorklogSnapshot(env, state, reason, onlyIfMissing);
+  if (typeof context?.waitUntil === "function") context.waitUntil(backup);
+  else await backup;
 }
 
 async function cacheWorklogSnapshot(env, state, reason, onlyIfMissing = false) {
@@ -1698,7 +1780,7 @@ async function worklogReadFallback(json, path, method, env, instanceId, error) {
   if (path === "/api/worklog/revision") {
     return json({ ok: true, data: {
       revision: Number(state.revision) || 0,
-      day: seoulDateKey(Date.now() - 6 * 60 * 60 * 1000),
+      day: worklogDay(),
       cached: true,
     } });
   }
@@ -1734,20 +1816,19 @@ function normalizeWorklogTask(value) {
   return normalizeWorklogState({ tasks: [value] }).tasks[0] || null;
 }
 
-async function runWorklogStatements(env, statements) {
-  for (let index = 0; index < statements.length; index += 80) {
-    const batch = statements.slice(index, index + 80);
+// bump(revision 올리기)는 묶음마다 함께 저장한다. 내용이 바뀌면 revision도 반드시 같이 바뀌어야
+// "revision이 같으면 전체를 읽지 않는다"가 안전하다(여러 묶음 중간에 실패해도 마찬가지).
+async function runWorklogStatements(env, statements, bump = null) {
+  const size = bump ? 79 : 80;
+  for (let index = 0; index === 0 || index < statements.length; index += size) {
+    const batch = statements.slice(index, index + size);
+    if (bump) batch.push(bump);
     if (batch.length) await env.DB.batch(batch);
   }
 }
 
-async function ensureWorklogRows(env) {
+async function migrateWorklogRows(env) {
   const instanceId = worklogInstanceId(env);
-  const existing = await env.DB.prepare(
-    `SELECT migrated FROM worklog_sync WHERE instance_id = ?`
-  ).bind(instanceId).first();
-  if (Number(existing?.migrated) === 1) return;
-
   const legacy = normalizeWorklogState(await loadSetting(env, "worklog", defaultWorklogState()));
   const now = Date.now();
   const inserts = legacy.tasks.map((task, position) => env.DB.prepare(
@@ -1767,19 +1848,29 @@ async function ensureWorklogRows(env) {
   ).bind(instanceId, now).run();
 }
 
-async function readWorklogRows(env) {
-  await ensureWorklogRows(env);
-  const instanceId = worklogInstanceId(env);
-  const [meta, rowsResult, sync] = await Promise.all([
+// revision 한 줄만 읽는다. 예전 저장 방식이면 행으로 옮긴 뒤 다시 읽는다.
+async function loadWorklogRevision(env) {
+  const read = () => env.DB.prepare(
+    `SELECT revision, migrated FROM worklog_sync WHERE instance_id = ?`
+  ).bind(worklogInstanceId(env)).first();
+  let row = await read();
+  if (Number(row?.migrated) !== 1) {
+    await migrateWorklogRows(env);
+    row = await read();
+  }
+  return Number(row?.revision) || 0;
+}
+
+// 업무 행 전체 읽기. revision은 꼭 이 함수보다 먼저 읽은 값을 넘긴다: 읽는 사이에 저장이 끼어들면
+// 번호가 낮게 남아 다음에 다시 읽게 되고, 새 번호에 예전 내용이 붙는 일은 생기지 않는다.
+async function readWorklogRows(env, revision) {
+  const [meta, rowsResult] = await Promise.all([
     loadSetting(env, "worklogMeta", worklogMeta(defaultWorklogState())),
     env.DB.prepare(
       `SELECT payload FROM worklog_tasks
        WHERE instance_id = ?
        ORDER BY position ASC, updated_at ASC, task_id ASC`
-    ).bind(instanceId).all(),
-    env.DB.prepare(
-      `SELECT revision FROM worklog_sync WHERE instance_id = ?`
-    ).bind(instanceId).first(),
+    ).bind(worklogInstanceId(env)).all(),
   ]);
   const tasks = (rowsResult?.results || [])
     .map(row => normalizeWorklogTask(safeParse(row.payload, null)))
@@ -1787,19 +1878,29 @@ async function readWorklogRows(env) {
   return normalizeWorklogState({
     ...(meta && typeof meta === "object" ? meta : {}),
     tasks,
-    revision: Number(sync?.revision) || 0,
+    revision,
   });
 }
 
-async function loadWorklogRevision(env) {
-  await ensureWorklogRows(env);
-  const row = await env.DB.prepare(
-    `SELECT revision FROM worklog_sync WHERE instance_id = ?`
-  ).bind(worklogInstanceId(env)).first();
-  return Number(row?.revision) || 0;
+// 지금 상태: revision → 메모리 → KV → (바뀌었을 때만) D1 전체. 전체를 읽었으면 effects.full = true.
+async function readWorklogState(env, effects) {
+  const revision = await loadWorklogRevision(env);
+  const unchanged = await unchangedWorklogState(env, revision);
+  if (unchanged) return unchanged;
+  const state = await readWorklogRows(env, revision);
+  effects.full = true;
+  return state;
 }
 
-async function bumpWorklogRevisionStatement(env, instanceId, now) {
+// 저장 직후의 상태를 읽어 메모리에 담고, 실제로 바뀌었는지 effects.changed에 남긴다.
+async function readSavedWorklogState(env, before, effects) {
+  const state = await readWorklogRows(env, await loadWorklogRevision(env));
+  rememberWorklogState(env, state);
+  effects.changed = effects.changed === true || worklogContent(before) !== worklogContent(state);
+  return state;
+}
+
+function bumpWorklogRevisionStatement(env, instanceId, now) {
   return env.DB.prepare(
     `INSERT INTO worklog_sync (instance_id, revision, migrated, updated_at)
      VALUES (?, 1, 1, ?)
@@ -1810,9 +1911,8 @@ async function bumpWorklogRevisionStatement(env, instanceId, now) {
   ).bind(instanceId, now);
 }
 
-async function patchWorklogState(env, rawPatch, effects = null) {
-  await ensureWorklogRows(env);
-  const before = effects ? worklogContent(await readWorklogRows(env)) : null;
+async function patchWorklogState(env, rawPatch, effects = {}, known = null) {
+  const before = known || await readWorklogState(env, effects);
   const patch = rawPatch && typeof rawPatch === "object" ? rawPatch : {};
   const instanceId = worklogInstanceId(env);
   const now = Date.now();
@@ -1889,20 +1989,17 @@ async function patchWorklogState(env, rawPatch, effects = null) {
        ON CONFLICT(instance_id, task_id) DO UPDATE SET deleted_at = excluded.deleted_at`
     ).bind(instanceId, id, now));
   });
-  statements.push(await bumpWorklogRevisionStatement(env, instanceId, now));
-  await runWorklogStatements(env, statements);
-
   if (patch.meta && typeof patch.meta === "object") {
     const current = await loadSetting(env, "worklogMeta", worklogMeta(defaultWorklogState()));
-    await saveSetting(env, "worklogMeta", worklogMeta({ ...current, ...patch.meta, tasks: [] }));
+    statements.push(saveRawSettingStatement(env, settingStorageKey(env, "worklogMeta"),
+      worklogMeta({ ...current, ...patch.meta, tasks: [] })));
   }
-  const state = await readWorklogRows(env);
-  if (effects) effects.changed = before !== worklogContent(state);
-  return state;
+  await runWorklogStatements(env, statements, bumpWorklogRevisionStatement(env, instanceId, now));
+  return readSavedWorklogState(env, before, effects);
 }
 
-async function mergeLegacyWorklogState(env, rawState) {
-  await ensureWorklogRows(env);
+async function mergeLegacyWorklogState(env, rawState, effects = {}) {
+  const before = await readWorklogState(env, effects);
   const state = normalizeWorklogState(rawState);
   const instanceId = worklogInstanceId(env);
   const now = Date.now();
@@ -1916,22 +2013,21 @@ async function mergeLegacyWorklogState(env, rawState) {
      )
      ON CONFLICT(instance_id, task_id) DO NOTHING`
   ).bind(instanceId, task.id, JSON.stringify(task), instanceId, now, instanceId, task.id));
-  statements.push(await bumpWorklogRevisionStatement(env, instanceId, now));
-  await runWorklogStatements(env, statements);
-  await saveSetting(env, "worklogMeta", worklogMeta(state));
-  return readWorklogRows(env);
+  statements.push(saveRawSettingStatement(env, settingStorageKey(env, "worklogMeta"), worklogMeta(state)));
+  await runWorklogStatements(env, statements, bumpWorklogRevisionStatement(env, instanceId, now));
+  return readSavedWorklogState(env, before, effects);
 }
 
-async function loadWorklogState(env, effects = null) {
-  const state = await readWorklogRows(env);
+async function loadWorklogState(env, effects = {}) {
+  const state = await readWorklogState(env, effects);
+  if (!effects.full || rememberWorklogState(env, state)) return state;
   const rolled = rollWorklogState(state);
-  if (!rolled.changed) return state;
   const before = new Map(state.tasks.map(task => [task.id, task]));
   const moved = rolled.state.tasks.filter(task => {
     const previous = before.get(task.id);
     return previous && (previous.date !== task.date || previous.rolledFrom !== task.rolledFrom);
   });
-  return patchWorklogState(env, { upserts: moved, meta: worklogMeta(rolled.state) }, effects);
+  return patchWorklogState(env, { upserts: moved, meta: worklogMeta(rolled.state) }, effects, state);
 }
 
 function normalizeImportantCalendarState(raw) {

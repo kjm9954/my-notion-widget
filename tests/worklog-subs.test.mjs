@@ -100,6 +100,7 @@ test("patch 저장: subs 저장·유지(subs 없는 upsert)·비우기·삭제, 
   // 예전에 저장된 행(payload에 subs 없음)도 읽으면 빈 배열, subs 없는 저장 후에도 빈 배열
   const legacy = { ...task("old"), date:"2099-01-02" };
   db.prepare("INSERT INTO worklog_tasks (instance_id, task_id, payload, position, updated_at) VALUES (?, ?, ?, 99, 0)").run(W, "old", JSON.stringify(legacy));
+  db.prepare("UPDATE worklog_sync SET revision = revision + 1 WHERE instance_id = ?").run(W); // 실제 저장처럼 변경 번호도 올린다
   state = await call(env, "GET", "/api/worklog/state");
   assert.deepEqual(find(state, "old").subs, []);
   state = await call(env, "POST", "/api/worklog/patch", { upserts:[{ ...legacy, title:"예전 행 수정" }] });
