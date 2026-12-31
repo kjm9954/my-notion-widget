@@ -17,6 +17,17 @@ NOTION_READING_YEARS_DATA_SOURCE_ID = "854b993c-8a61-8333-a37c-07c186deda8e"
 # 반복 일정 자동 생성은 Cron을 꺼서 멈춘 상태다. 다시 쓰려면 crons를 ["* * * * *"]로 되돌린다.
 crons = []
 
+# 업무일지 읽기 기록(worklog-read)을 배포 뒤에도 볼 수 있게 Workers 로그를 켠다.
+# 이 블록이 없으면 wrangler deploy가 로그 저장을 끈다. 요청 주소의 ?w= 키가 남지 않도록
+# 요청별 자동 기록은 끄고, 주소의 쿼리도 지운다.
+[observability]
+enabled = true
+redact_query_string = true
+
+[observability.logs]
+enabled = true
+invocation_logs = false
+
 [[d1_databases]]
 binding = "DB"
 database_name = "notion_widget_db"
